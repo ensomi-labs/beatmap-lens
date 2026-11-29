@@ -44,11 +44,22 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 def _load_sound_prototype_engine_cls():
     """Dynamically load ``sound_prototype.SoundPrototypeEngine`` when present, else DSP fallback."""
-    proto_dir = os.environ.get("ENSOMI_SOUND_PROTOTYPE_DIR") or str(
-        Path(__file__).resolve().parent.parent
+    proto_dir = str(
+        Path(
+            os.environ.get("ENSOMI_SOUND_PROTOTYPE_DIR")
+            or Path(__file__).resolve().parent.parent
+        ).resolve()
     )
-    if (Path(proto_dir) / "sound_prototype" / "__init__.py").is_file():
-        if proto_dir not in sys.path:
+    init_file = Path(proto_dir) / "sound_prototype" / "__init__.py"
+    if init_file.is_file():
+        existing = sys.modules.get("sound_prototype")
+        existing_file = getattr(existing, "__file__", None) if existing is not None else None
+        if existing_file is not None and Path(existing_file).resolve() != init_file.resolve():
+            for mod_name in [k for k in sys.modules if k == "sound_prototype" or k.startswith("sound_prototype.")]:
+                sys.modules.pop(mod_name, None)
+        if sys.path[:1] != [proto_dir]:
+            if proto_dir in sys.path:
+                sys.path.remove(proto_dir)
             sys.path.insert(0, proto_dir)
         from sound_prototype import SoundPrototypeEngine  # type: ignore[import-not-found]
 

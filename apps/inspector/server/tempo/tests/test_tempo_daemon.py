@@ -930,15 +930,27 @@ class SoundPrototypeFallbackAndSeamTest(unittest.TestCase):
                 self.assertEqual(solo_res["sampleCount"], mix_res["sampleCount"])
                 self.assertEqual(resid_res["sampleCount"], mix_res["sampleCount"])
 
-                def _read_i16(b64_str: str) -> np.ndarray:
-                    raw = base64.b64decode(b64_str)
-                    with wave.open(io.BytesIO(raw), "rb") as wf:
-                        return np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype(np.int32)
+                def _read_wav_f32(b64_str: str) -> np.ndarray:
+                    import struct
 
-                arr_solo = _read_i16(solo_res["wavBase64"])
-                arr_resid = _read_i16(resid_res["wavBase64"])
-                arr_mix = _read_i16(mix_res["wavBase64"])
-                self.assertLessEqual(int(np.max(np.abs((arr_solo + arr_resid) - arr_mix))), 2)
+                    raw = base64.b64decode(b64_str)
+                    if struct.unpack_from("<H", raw, 20)[0] == 3:
+                        # IEEE 32-bit float RIFF WAV (unclipped >0 dBFS preservation)
+                        pos = 12
+                        while pos + 8 <= len(raw):
+                            cid_tag = raw[pos : pos + 4]
+                            csz = struct.unpack_from("<I", raw, pos + 4)[0]
+                            if cid_tag == b"data":
+                                return np.frombuffer(raw[pos + 8 : pos + 8 + csz], dtype="<f4").astype(np.float64)
+                            pos += 8 + csz + (csz & 1)
+                        raise AssertionError("Missing RIFF data chunk")
+                    with wave.open(io.BytesIO(raw), "rb") as wf:
+                        return np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype(np.float64) / 32768.0
+
+                arr_solo = _read_wav_f32(solo_res["wavBase64"])
+                arr_resid = _read_wav_f32(resid_res["wavBase64"])
+                arr_mix = _read_wav_f32(mix_res["wavBase64"])
+                self.assertLessEqual(float(np.max(np.abs((arr_solo + arr_resid) - arr_mix))), 1e-4)
 
                 # Peel residual excludes rejected candidate and elevates residual complement
                 peeled = server.dispatch_sync(

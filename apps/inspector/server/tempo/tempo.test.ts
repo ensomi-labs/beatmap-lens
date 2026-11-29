@@ -128,6 +128,7 @@ function buildSyntheticWav(options: {
 
 function decodeWavInt16Mono(wav: Buffer): Int16Array {
   expect(wav.subarray(0, 4).toString("ascii")).toBe("RIFF");
+  const formatTag = wav.readUInt16LE(20);
   const channels = wav.readUInt16LE(22);
   let pos = 12;
   while (pos + 8 <= wav.length) {
@@ -135,6 +136,15 @@ function decodeWavInt16Mono(wav: Buffer): Int16Array {
     const chunkSize = wav.readUInt32LE(pos + 4);
     if (chunkId === "data") {
       const start = pos + 8;
+      if (formatTag === 3) {
+        const frames = Math.floor(chunkSize / (4 * channels));
+        const out = new Int16Array(frames);
+        for (let i = 0; i < frames; i += 1) {
+          const v = Math.max(-1, Math.min(1, wav.readFloatLE(start + i * 4 * channels)));
+          out[i] = Math.round(v * 32767);
+        }
+        return out;
+      }
       const frames = Math.floor(chunkSize / (2 * channels));
       const out = new Int16Array(frames);
       for (let i = 0; i < frames; i += 1) {
