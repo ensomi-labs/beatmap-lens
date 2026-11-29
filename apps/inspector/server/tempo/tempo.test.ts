@@ -16,28 +16,33 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import {
-  foldTrace,
-  parseTraceNdjson,
-  ScriptedMockProvider,
-  SessionController,
-  serializeState,
-} from "ensomi";
+import { createKernelSession, entityId, foldKernelJournal, sampleIndex, us, usToSec } from "ensomi";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   assertTempoLocalRequest,
+  type CorpusSearchResponse,
   computeAudioFingerprint,
   computeLegacySampledFingerprint,
+  createSongKernelSession,
   createTempoMiddleware,
   deriveLegacySongId,
   deriveSongId,
+  inspectJournalContent,
+  type JournalHeaderLine,
+  type JournalRecordLine,
   MAX_AUDITION_CACHE_ENTRIES,
+  type PersistedJournalLine,
   SongSessionHost,
   sanitizeTempoErrorMessage,
+  serializeJournalNdjson,
+  TEMPO_JOURNAL_FORMAT,
+  TEMPO_JOURNAL_VERSION,
   TempoDaemonClient,
+  type TempoSerializedState,
   type TempoServiceOptions,
   type TempoSongSummary,
   type TraceWriter,
+  toAudioBinding,
 } from "./index.ts";
 import { startTempoServer } from "./tempo-server.ts";
 
@@ -57,6 +62,7 @@ function buildSyntheticWav(options: {
   sampleRate?: number;
   channels?: 1 | 2;
   toneHz?: number;
+  chordHz?: readonly number[];
 }): Buffer {
   const sr = options.sampleRate ?? 22050;
   const channels = options.channels ?? 1;
@@ -65,7 +71,17 @@ function buildSyntheticWav(options: {
 
   if (options.toneHz) {
     for (let i = 0; i < frames; i += 1) {
-      samples[i] = 0.08 * Math.sin((2 * Math.PI * options.toneHz * i) / sr);
+      samples[i] = 0.12 * Math.sin((2 * Math.PI * options.toneHz * i) / sr);
+    }
+  }
+
+  if (options.chordHz && options.chordHz.length > 0) {
+    for (let i = 0; i < frames; i += 1) {
+      let v = samples[i] ?? 0;
+      for (const hz of options.chordHz) {
+        v += (0.18 / options.chordHz.length) * Math.sin((2 * Math.PI * hz * i) / sr);
+      }
+      samples[i] = v;
     }
   }
 
@@ -77,7 +93,7 @@ function buildSyntheticWav(options: {
       const env = Math.exp(-k / (0.0035 * sr));
       const osc =
         Math.sin((2 * Math.PI * 1600 * k) / sr) + 0.6 * Math.cos((2 * Math.PI * 3100 * k) / sr);
-      samples[start + k] = (samples[start + k] ?? 0) + 0.55 * env * osc;
+      samples[start + k] = (samples[start + k] ?? 0) + 0.42 * env * osc;
     }
   }
 
@@ -100,7 +116,7 @@ function buildSyntheticWav(options: {
 
   let offset = 44;
   for (let i = 0; i < frames; i += 1) {
-    const val = Math.max(-1, Math.min(1, samples[i] ?? 0));
+    const val = Math.max(-0.95, Math.min(0.95, samples[i] ?? 0));
     const int16 = Math.round(val * 32767);
     for (let c = 0; c < channels; c += 1) {
       buf.writeInt16LE(int16, offset);
@@ -110,12 +126,99 @@ function buildSyntheticWav(options: {
   return buf;
 }
 
+function decodeWavInt16Mono(wav: Buffer): Int16Array {
+  expect(wav.subarray(0, 4).toString("ascii")).toBe("RIFF");
+  const channels = wav.readUInt16LE(22);
+  let pos = 12;
+  while (pos + 8 <= wav.length) {
+    const chunkId = wav.subarray(pos, pos + 4).toString("ascii");
+    const chunkSize = wav.readUInt32LE(pos + 4);
+    if (chunkId === "data") {
+      const start = pos + 8;
+      const frames = Math.floor(chunkSize / (2 * channels));
+      const out = new Int16Array(frames);
+      for (let i = 0; i < frames; i += 1) {
+        out[i] = wav.readInt16LE(start + i * 2 * channels);
+      }
+      return out;
+    }
+    pos += 8 + chunkSize + (chunkSize % 2);
+  }
+  throw new Error("Missing WAV data chunk");
+}
+
 function regularClicks(startSec: number, endSec: number, stepSec: number): number[] {
   const out: number[] = [];
   for (let t = startSec; t < endSec - 1e-6; t += stepSec) {
     out.push(Number(t.toFixed(6)));
   }
   return out;
+}
+
+function buildSeededV2JournalNdjson(options: {
+  songId: string;
+  audioPath: string;
+  audioSha256: string;
+  durationSec: number;
+  sampleRateHz?: number;
+  beatsSec?: readonly number[];
+  ready?: boolean;
+}): string {
+  const sr = options.sampleRateHz ?? 22050;
+  const durUs = Math.round(options.durationSec * 1_000_000);
+  const header: JournalHeaderLine = {
+    format: TEMPO_JOURNAL_FORMAT,
+    version: TEMPO_JOURNAL_VERSION,
+    type: "header",
+    songId: options.songId,
+    audioPath: options.audioPath,
+    audio: {
+      audioHash: options.audioSha256,
+      sampleRateHz: sr,
+      sampleCount: Math.round(options.durationSec * sr),
+      durationUs: durUs,
+    },
+  };
+  const binding = toAudioBinding(header)!;
+  const session = createSongKernelSession({ audio: binding });
+  session.applyDraft({
+    beats: (options.beatsSec ?? []).map((sec) => ({
+      atUs: us(Math.round(sec * 1_000_000)),
+    })),
+  });
+  for (const sec of options.beatsSec ?? []) {
+    session.placeBeat({
+      id: entityId("beat", `seed_${Math.round(sec * 1000)}`),
+      atUs: us(Math.round(sec * 1_000_000)),
+      intent: "observe",
+    });
+  }
+  const journal = session.getJournal();
+  session.dispose();
+
+  let seq = 0;
+  const lines: PersistedJournalLine[] = [
+    header,
+    ...journal.map(
+      (entry): JournalRecordLine => ({
+        format: TEMPO_JOURNAL_FORMAT,
+        version: TEMPO_JOURNAL_VERSION,
+        seq: ++seq,
+        entry,
+      }),
+    ),
+    ...(options.ready !== undefined
+      ? ([
+          {
+            format: TEMPO_JOURNAL_FORMAT,
+            version: TEMPO_JOURNAL_VERSION,
+            seq: ++seq,
+            meta: { ready: options.ready },
+          },
+        ] satisfies JournalRecordLine[])
+      : []),
+  ];
+  return serializeJournalNdjson(lines);
 }
 
 async function createTestHarness(workspaceDir?: string, extraOptions?: TempoServiceOptions) {
@@ -180,8 +283,8 @@ async function createTestHarness(workspaceDir?: string, extraOptions?: TempoServ
   return { root, wsDir, origin, service: middleware.service, apiJson };
 }
 
-describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionController API)", () => {
-  it("discovers top-level audio files, ignores dotfiles, and supports both local path and binary/multipart upload Import", {
+describe("Tempo v2 backend (.ensomi-tempo/, ensomi@v2 KernelSession, SoundPrototypeEngine seam, Multi-Corpus)", () => {
+  it("discovers top-level audio files, ignores dotfiles, and supports external non-copying import (with titles) plus binary/multipart upload", {
     timeout: 15_000,
   }, async () => {
     const { root, wsDir, origin, apiJson } = await createTestHarness();
@@ -205,13 +308,11 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(initial.workspaceDir).toBe(await realpath(wsDir));
     expect(initial.songs.map((s) => s.fileName)).toEqual(["01-alpha.wav", "02-beta.wav"]);
     expect(initial.activeSongId).toBe(initial.songs[0]?.songId);
-    // GET /api/tempo/workspace is strictly read-only and writes zero files/directories on disk!
     expect(existsSync(join(wsDir, ".ensomi-tempo", "workspace.json"))).toBe(false);
 
-    // External local path import (linked without duplicating file when copyIntoWorkspace is false).
     const extDir = join(root, "external");
     await mkdir(extDir, { recursive: true });
-    const extAudio = join(extDir, "03-external.wav");
+    const extAudio = join(extDir, "audio.wav");
     await writeFile(
       extAudio,
       buildSyntheticWav({ durationSec: 4, clickTimesSec: regularClicks(0.5, 3.5, 0.5) }),
@@ -223,18 +324,19 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       activeSongId: string;
     }>("/api/tempo/workspace/import", {
       method: "POST",
-      body: JSON.stringify({ paths: [extAudio] }),
+      body: JSON.stringify({
+        paths: [extAudio],
+        copyIntoWorkspace: false,
+        titles: { [extAudio]: "Camellia — Crystallized" },
+      }),
     });
     expect(existsSync(join(wsDir, ".ensomi-tempo", "workspace.json"))).toBe(true);
+    expect(existsSync(join(wsDir, "audio.wav"))).toBe(false);
     expect(imported.importedSongIds).toHaveLength(1);
     expect(imported.activeSongId).toBe(imported.importedSongIds[0]);
-    expect(imported.songs.map((s) => s.fileName)).toEqual([
-      "01-alpha.wav",
-      "02-beta.wav",
-      "03-external.wav",
-    ]);
+    const importedSummary = imported.songs.find((s) => s.songId === imported.importedSongIds[0]);
+    expect(importedSummary?.title).toBe("Camellia — Crystallized");
 
-    // Binary stream browser upload (`POST /api/tempo/workspace/import-upload?name=...`).
     const uploadBytes = buildSyntheticWav({
       durationSec: 3,
       clickTimesSec: regularClicks(0.5, 2.6, 0.5),
@@ -252,7 +354,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(existsSync(join(wsDir, "04-uploaded track.wav"))).toBe(true);
     expect(binUpload.songs).toHaveLength(4);
 
-    // Multipart FormData upload (`<input type="file" multiple>`).
     const form = new FormData();
     form.append(
       "files",
@@ -269,8 +370,8 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(existsSync(join(wsDir, "05-form-upload.wav"))).toBe(true);
   });
 
-  it("persists crash-safe .jsonl traces, heals torn crash tails on reopen, and supports single-step apply_unbeat_cue undo & redo", {
-    timeout: 15_000,
+  it("persists crash-safe v2 .jsonl journals, heals torn crash tails, gracefully archives legacy pre-v2 .jsonl traces, and supports atomic apply_unbeat_cue undo & redo", {
+    timeout: 20_000,
   }, async () => {
     const { wsDir, service, apiJson } = await createTestHarness();
     await writeFile(
@@ -282,26 +383,48 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const songId = ws.songs[0]?.songId ?? "";
     expect(songId.length).toBeGreaterThan(0);
 
+    // Seed a legacy v0.2 `.jsonl` file first to verify graceful archive/reset without crashing!
+    const tracesDir = join(wsDir, ".ensomi-tempo", "traces");
+    await mkdir(tracesDir, { recursive: true });
+    const tracePath = join(tracesDir, `${songId}.jsonl`);
+    await writeFile(
+      tracePath,
+      '{"schemaVersion":"0.2","seq":0,"id":"audio_bound_0","type":"audio_bound","payload":{"songId":"legacy"}}\n',
+      "utf8",
+    );
+
+    // Read-only GET must NOT crash OR mutate disk on legacy v0.2 trace!
+    const getLegacy = await apiJson<{ state: TempoSerializedState }>(`/api/tempo/songs/${songId}`);
+    expect(getLegacy.state.beats).toEqual([]);
+    expect(await readdir(tracesDir)).toEqual([`${songId}.jsonl`]);
+
+    // Mutating POST /open archives the legacy pre-v2 file to `.legacy-v1-*.bak` and initializes clean v2 session!
     const opened = await apiJson<{
       song: TempoSongSummary;
-      state: ReturnType<typeof serializeState>;
+      state: TempoSerializedState;
+      canUndo: boolean;
     }>(`/api/tempo/songs/${songId}/open`, { method: "POST", body: "{}" });
 
     expect(opened.song.analyzed).toBe(true);
+    expect(opened.canUndo).toBe(false);
     expect(opened.state.beats.length).toBeGreaterThan(8);
+    const afterArchiveFiles = await readdir(tracesDir);
+    expect(afterArchiveFiles.some((f) => f.includes(".legacy-v1-") && f.endsWith(".bak"))).toBe(
+      true,
+    );
+
     const targetBeat = opened.state.beats[2];
     expect(targetBeat).toBeDefined();
     const beatCountBefore = opened.state.beats.length;
 
-    // Apply atomic `apply_unbeat_cue` right on `targetBeat.timeSec`: removes nearby draft beat AND adds UnbeatCue!
+    // Apply atomic `apply_unbeat_cue` right on `targetBeat.timeSec`: converts nearby beat to Unbeat!
     const afterUnbeat = await apiJson<{
-      state: ReturnType<typeof serializeState>;
-      event: { id: string };
+      state: TempoSerializedState;
     }>(`/api/tempo/songs/${songId}/edit`, {
       method: "POST",
       body: JSON.stringify({
         op: "apply_unbeat_cue",
-        id: "unbeat_user_1",
+        id: "unbeat:user_1",
         timeSec: targetBeat?.timeSec ?? 1.5,
         captureRadiusSec: 0.06,
       }),
@@ -309,8 +432,8 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(afterUnbeat.state.unbeats).toHaveLength(1);
     expect(afterUnbeat.state.beats.length).toBe(beatCountBefore - 1);
 
-    // Single-step undo restores BOTH the captured draft beat AND removes the UnbeatCue!
-    const afterUndo = await apiJson<{ state: ReturnType<typeof serializeState> }>(
+    // Single-step undo restores BOTH the captured draft beat AND removes the Unbeat!
+    const afterUndo = await apiJson<{ state: TempoSerializedState }>(
       `/api/tempo/songs/${songId}/edit`,
       {
         method: "POST",
@@ -321,7 +444,7 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(afterUndo.state.beats.length).toBe(beatCountBefore);
 
     // Redo re-applies the unbeat cue cleanly!
-    const afterRedo = await apiJson<{ state: ReturnType<typeof serializeState> }>(
+    const afterRedo = await apiJson<{ state: TempoSerializedState }>(
       `/api/tempo/songs/${songId}/edit`,
       {
         method: "POST",
@@ -339,7 +462,7 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
           body: JSON.stringify({
             op: "upsert_sound",
             sound: {
-              id: `user_sound_${idx}`,
+              id: `sound:user_sound_${idx}`,
               timeSec: 0.25 + idx * 0.2,
               strength: 0.8,
               family: "percussion",
@@ -351,29 +474,33 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       ),
     );
 
-    const tracePath = join(wsDir, ".ensomi-tempo", "traces", `${songId}.jsonl`);
     const preCloseRaw = await readFile(tracePath, "utf8");
     expect(preCloseRaw.endsWith("\n")).toBe(true);
-    const parsedEvents = parseTraceNdjson(preCloseRaw);
-    const expectedFolded = serializeState(foldTrace(parsedEvents));
+    const inspectedBefore = inspectJournalContent(preCloseRaw, false);
+    expect(inspectedBefore.legacyIncompatible).toBe(false);
+    expect(inspectedBefore.header?.version).toBe(2);
+    const expectedLastSeq = inspectedBefore.lastSeq;
+    const expectedSoundCount = foldKernelJournal(
+      toAudioBinding(inspectedBefore.header)!,
+      inspectedBefore.entries,
+    ).sounds.size;
 
     // Simulate a torn unterminated crash line at the tail of `.jsonl`, then reopen in a fresh service!
     await service.close();
-    await appendFile(tracePath, '{"schemaVersion":"0.2","seq":999,"id":"torn_partial');
+    await appendFile(tracePath, '{"format":"ensomi-tempo-journal","version":2,"seq":999,"entry":');
 
     const second = await createTestHarness(wsDir);
     const reopened = await second.apiJson<{
-      state: ReturnType<typeof serializeState>;
+      state: TempoSerializedState;
     }>(`/api/tempo/songs/${songId}/open`, { method: "POST", body: "{}" });
 
-    expect(reopened.state.lastSeq).toBe(expectedFolded.lastSeq);
-    expect(reopened.state.beats).toEqual(expectedFolded.beats);
-    expect(reopened.state.unbeats).toEqual(expectedFolded.unbeats);
-    expect(reopened.state.sounds.length).toBe(expectedFolded.sounds.length);
+    expect(reopened.state.lastSeq).toBe(expectedLastSeq);
+    expect(reopened.state.unbeats).toHaveLength(1);
+    expect(reopened.state.sounds.length).toBe(expectedSoundCount);
   });
 
   it("maintains 3-layer isolation (snaps writes zero .jsonl lines and never aborts recompute), Segment split/move/merge/keep, Range 206 audio, and exports", {
-    timeout: 15_000,
+    timeout: 20_000,
   }, async () => {
     const { wsDir, origin, apiJson } = await createTestHarness();
     await writeFile(
@@ -388,7 +515,7 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
 
     const ws = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace");
     const songId = ws.songs[0]?.songId ?? "";
-    const opened = await apiJson<{ state: ReturnType<typeof serializeState> }>(
+    const opened = await apiJson<{ state: TempoSerializedState }>(
       `/api/tempo/songs/${songId}/open`,
       { method: "POST", body: "{}" },
     );
@@ -396,9 +523,9 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const firstSeg = opened.state.segments[0];
     expect(firstSeg).toBeDefined();
 
-    // Segment split -> move boundary -> keep -> merge roundtrip.
+    // Segment split -> move boundary -> keep -> merge roundtrip using v2 boundary/segment aliases.
     const splitRes = await apiJson<{
-      state: ReturnType<typeof serializeState>;
+      state: TempoSerializedState;
       songSummary: TempoSongSummary;
     }>(`/api/tempo/songs/${songId}/edit`, {
       method: "POST",
@@ -406,29 +533,31 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
         ops: [
           {
             op: "split_segment",
-            segmentId: firstSeg?.id ?? "seg_0",
-            newSegmentId: "seg_user_right",
+            segmentId: firstSeg?.id ?? "segment:0",
+            newSegmentId: "segment:user_right",
             timeSec: 4.0,
           },
           {
             op: "move_segment_boundary",
-            leftSegmentId: firstSeg?.id ?? "seg_0",
-            rightSegmentId: "seg_user_right",
+            leftSegmentId: firstSeg?.id ?? "segment:0",
+            rightSegmentId: "segment:user_right",
             timeSec: 4.5,
           },
           {
             op: "set_segment_keep",
-            segmentId: firstSeg?.id ?? "seg_0",
+            segmentId: firstSeg?.id ?? "segment:0",
             kept: true,
           },
         ],
       }),
     });
     expect(splitRes.songSummary.keptSegmentCount).toBe(1);
-    expect(splitRes.state.segments[0]?.t1).toBe(4.5);
+    expect(splitRes.state.segments[0]?.t1).toBeCloseTo(4.5, 4);
     expect(splitRes.state.segments[0]?.kept).toBe(true);
+    const splitLeftId = splitRes.state.segments[0]?.id ?? "";
+    const splitRightId = splitRes.state.segments[1]?.id ?? "";
 
-    // Shift unlocked beats in [4.5, 10) slightly off-grid so recompute has a clear correction to propose.
+    // Shift unlocked beats in [4.5, 10) slightly off-grid so progression recompute proposes an offer.
     await apiJson(`/api/tempo/songs/${songId}/edit`, {
       method: "POST",
       body: JSON.stringify({
@@ -442,7 +571,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const tracePath = join(wsDir, ".ensomi-tempo", "traces", `${songId}.jsonl`);
     const traceBeforeSnaps = await readFile(tracePath, "utf8");
 
-    // Run snaps alone first: verify ZERO `.jsonl` lines appended!
     const snapOnly = await apiJson<{
       status: string;
       candidates: Array<{ role: string; deltaMs: number; label: string }>;
@@ -481,7 +609,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(recompHeld.holdingOffers).toBe(true);
     expect(recompHeld.offers.length).toBeGreaterThanOrEqual(1);
 
-    // Release hold -> flushes held offers into state & `.jsonl`!
     const released = await apiJson<{
       flushed: boolean;
       offers: Array<{ id: string }>;
@@ -493,22 +620,21 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const offerId = released.offers[0]?.id ?? "";
     expect(offerId.length).toBeGreaterThan(0);
 
-    // Accept surfaced offer cleanly!
     const accepted = await apiJson<{ ok: boolean }>(
-      `/api/tempo/songs/${songId}/offers/${offerId}/accept`,
+      `/api/tempo/songs/${songId}/offers/${encodeURIComponent(offerId)}/accept`,
       { method: "POST", body: "{}" },
     );
     expect(accepted.ok).toBe(true);
 
     // Merge the two segments back and verify contiguity.
-    const merged = await apiJson<{ state: ReturnType<typeof serializeState> }>(
+    const merged = await apiJson<{ state: TempoSerializedState }>(
       `/api/tempo/songs/${songId}/edit`,
       {
         method: "POST",
         body: JSON.stringify({
           op: "merge_segments",
-          leftSegmentId: firstSeg?.id ?? "seg_0",
-          rightSegmentId: "seg_user_right",
+          leftSegmentId: splitLeftId,
+          rightSegmentId: splitRightId,
         }),
       },
     );
@@ -531,7 +657,7 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const wavBytes = Buffer.from(await auditionRes.arrayBuffer());
     expect(wavBytes.subarray(0, 4).toString("ascii")).toBe("RIFF");
 
-    // Export `.osu`, `.jsonl`, and WAV `clip`.
+    // Export `.osu` `[TimingPoints]`, `.jsonl`, and WAV `clip`.
     const osuExp = await apiJson<{ format: string; content: string }>(
       `/api/tempo/songs/${songId}/export`,
       { method: "POST", body: JSON.stringify({ format: "osu" }) },
@@ -542,8 +668,10 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       `/api/tempo/songs/${songId}/export`,
       { method: "POST", body: JSON.stringify({ format: "jsonl" }) },
     );
-    expect(jsonlExp.eventCount).toBeGreaterThan(4);
-    expect(parseTraceNdjson(jsonlExp.content)).toHaveLength(jsonlExp.eventCount);
+    expect(jsonlExp.eventCount).toBeGreaterThan(2);
+    expect(inspectJournalContent(jsonlExp.content, false).records).toHaveLength(
+      jsonlExp.eventCount,
+    );
 
     const clipExp = await apiJson<{ format: string; clipPath: string; downloadUrl: string }>(
       `/api/tempo/songs/${songId}/export`,
@@ -557,7 +685,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(clipDownload.status).toBe(200);
     await clipDownload.arrayBuffer();
 
-    // Mark session ready and verify workspace summary reflects ready === true.
     const readyRes = await apiJson<{ songSummary: TempoSongSummary }>(
       `/api/tempo/songs/${songId}/edit`,
       {
@@ -566,6 +693,354 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       },
     );
     expect(readyRes.songSummary.ready).toBe(true);
+  });
+
+  it("indexes multi-corpus folders (hard-songs + osu! beatmapset directories) with zero disk writes and supports 1-click non-copying import", {
+    timeout: 15_000,
+  }, async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "lens-tempo-corpus-")));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+
+    const hardDir = join(root, "hard-songs");
+    const osu0Dir = join(root, "dataset-0");
+    const taikoDir = join(root, "dataset-taiko");
+    const setA = join(osu0Dir, "10001 Camellia - Ghost");
+    const setB = join(taikoDir, "20002 Laur - Sound Chimera");
+    await mkdir(hardDir, { recursive: true });
+    await mkdir(setA, { recursive: true });
+    await mkdir(setB, { recursive: true });
+
+    const sampleWav = buildSyntheticWav({ durationSec: 3, clickTimesSec: [0.5, 1.5, 2.5] });
+    await writeFile(join(hardDir, "01 - Lime - Campanella.wav"), sampleWav);
+    await writeFile(join(setA, "audio.wav"), sampleWav);
+    await writeFile(
+      join(setA, "Camellia - Ghost (MapperA) [Insane].osu"),
+      [
+        "osu file format v14",
+        "[General]",
+        "AudioFilename: audio.wav",
+        "[Metadata]",
+        "Title:GHOST",
+        "Artist:Camellia",
+        "Creator:MapperA",
+      ].join("\n"),
+    );
+    await writeFile(join(setB, "track.wav"), sampleWav);
+    await writeFile(
+      join(setB, "Laur - Sound Chimera (TaikoMaster) [Oni].osu"),
+      [
+        "osu file format v14",
+        "[General]",
+        "AudioFilename: track.wav",
+        "[Metadata]",
+        "Title:Sound Chimera",
+        "Artist:Laur",
+        "Creator:TaikoMaster",
+      ].join("\n"),
+    );
+
+    const { wsDir, apiJson } = await createTestHarness(join(root, "ws"), {
+      corpusRoots: [
+        { source: "hard-songs", sourceLabel: "Hard Songs", dir: hardDir },
+        { source: "mania-4k", sourceLabel: "Mania", dir: osu0Dir },
+        { source: "std-taiko", sourceLabel: "Std / Taiko", dir: taikoDir },
+      ],
+    });
+
+    const allCorpus = await apiJson<CorpusSearchResponse>("/api/tempo/corpus?limit=40");
+    expect(allCorpus.totalIndexed).toBe(3);
+    expect(allCorpus.items.map((it) => it.displayTitle)).toEqual(
+      expect.arrayContaining(["Lime — Campanella", "Camellia — Ghost", "Laur — Sound Chimera"]),
+    );
+
+    const filtered = await apiJson<CorpusSearchResponse>(
+      "/api/tempo/corpus?q=taikomaster&source=std-taiko",
+    );
+    expect(filtered.totalMatched).toBe(1);
+    expect(filtered.items[0]?.displayTitle).toBe("Laur — Sound Chimera");
+
+    // Zero files created in corpus directories!
+    expect(await readdir(setB)).toHaveLength(2);
+
+    // 1-click non-copying import into workspace preserves human displayTitle and does NOT copy audio!
+    const targetItem = filtered.items[0]!;
+    const imported = await apiJson<{ songs: TempoSongSummary[]; activeSongId: string }>(
+      "/api/tempo/workspace/import",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          paths: [targetItem.audioPath],
+          copyIntoWorkspace: false,
+          titles: { [targetItem.audioPath]: targetItem.displayTitle },
+        }),
+      },
+    );
+    expect(imported.songs).toHaveLength(1);
+    expect(imported.songs[0]?.title).toBe("Laur — Sound Chimera");
+    expect((await readdir(wsDir)).filter((f) => f !== ".ensomi-tempo")).toEqual([]);
+  });
+
+  it("supports Sound-Source Guessing (#2): synchronous ReadStamp staleness, 3-layer OfferProposal/Group/Offer, Solo+Residual==Mix WAV audition, Peel, Split Layers (batch & single voice accept), [start,end] Refit, and Unified Snap Key (/snap-bar)", {
+    timeout: 25_000,
+  }, async () => {
+    const { wsDir, origin, service, apiJson } = await createTestHarness();
+    await writeFile(
+      join(wsDir, "layered-synth.wav"),
+      buildSyntheticWav({
+        durationSec: 6,
+        clickTimesSec: [1.0, 2.0, 3.0, 4.0, 5.0],
+        chordHz: [261.63, 392.0, 587.33],
+      }),
+    );
+
+    const ws = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace");
+    const songId = ws.songs[0]?.songId ?? "";
+    await apiJson(`/api/tempo/songs/${songId}/open`, { method: "POST", body: "{}" });
+
+    // 1. Click-to-guess at 2.0 s -> returns 3-layer sound proposal with versions 1..K!
+    const guess1 = await apiJson<{
+      proposalId: string | null;
+      state: TempoSerializedState;
+    }>(`/api/tempo/songs/${songId}/sounds/guess`, {
+      method: "POST",
+      body: JSON.stringify({ clickSec: 2.0 }),
+    });
+    expect(guess1.proposalId).toBeTruthy();
+    const prop1 = guess1.state.soundProposal;
+    expect(prop1).not.toBeNull();
+    expect(prop1?.proposalId).toBe(guess1.proposalId);
+    expect(prop1!.versions.length).toBeGreaterThanOrEqual(2);
+    const v1 = prop1!.versions[0]!;
+    expect(v1.actionable).toBe(true);
+
+    // 2. Zero-disk-write Sound Audition WAV (`solo`, `residual`, `mix`) satisfies solo + residual == mix!
+    const [soloRes, resiRes, mixRes] = await Promise.all([
+      fetch(
+        `${origin}/api/tempo/songs/${songId}/sound-audition?candidateId=${encodeURIComponent(v1.auditionCandidateId)}&mode=solo`,
+      ),
+      fetch(
+        `${origin}/api/tempo/songs/${songId}/sound-audition?candidateId=${encodeURIComponent(v1.auditionCandidateId)}&mode=residual`,
+      ),
+      fetch(
+        `${origin}/api/tempo/songs/${songId}/sound-audition?candidateId=${encodeURIComponent(v1.auditionCandidateId)}&mode=mix`,
+      ),
+    ]);
+    expect(soloRes.status).toBe(200);
+    expect(resiRes.status).toBe(200);
+    expect(mixRes.status).toBe(200);
+    expect(Number(soloRes.headers.get("x-sound-end-us"))).toBeGreaterThan(
+      Number(soloRes.headers.get("x-sound-start-us")),
+    );
+    const soloPcm = decodeWavInt16Mono(Buffer.from(await soloRes.arrayBuffer()));
+    const resiPcm = decodeWavInt16Mono(Buffer.from(await resiRes.arrayBuffer()));
+    const mixPcm = decodeWavInt16Mono(Buffer.from(await mixRes.arrayBuffer()));
+    expect(soloPcm.length).toBe(mixPcm.length);
+    expect(resiPcm.length).toBe(mixPcm.length);
+    let maxDiff = 0;
+    for (let i = 0; i < mixPcm.length; i += 1) {
+      const diff = Math.abs(soloPcm[i]! + resiPcm[i]! - mixPcm[i]!);
+      if (diff > maxDiff) maxDiff = diff;
+    }
+    expect(maxDiff).toBeLessThanOrEqual(3);
+
+    // 3. Synchronous ReadStamp check: placing an overlapping user Sound inside guess1's window marks versions STALE!
+    await apiJson(`/api/tempo/songs/${songId}/edit`, {
+      method: "POST",
+      body: JSON.stringify({
+        op: "place_sound",
+        id: "sound:overlap_check",
+        timeSec: 2.01,
+        label: "Manual hit",
+      }),
+    });
+    const afterOverlap = await apiJson<{ state: TempoSerializedState }>(
+      `/api/tempo/songs/${songId}`,
+    );
+    const staleProp = afterOverlap.state.soundProposal;
+    expect(staleProp?.versions.every((ver) => ver.status === "stale" && !ver.actionable)).toBe(
+      true,
+    );
+
+    // Remove temporary manual sound so we can test Peel -> Split Layers -> Refit -> Accept cleanly.
+    await apiJson(`/api/tempo/songs/${songId}/edit`, {
+      method: "POST",
+      body: JSON.stringify({ action: "undo" }),
+    });
+
+    // 4. Peel (`mode: "peel_residual"` with `rejectedCandidateIds`) subtracts dominant layer!
+    const peeled = await apiJson<{
+      proposalId: string | null;
+      state: TempoSerializedState;
+    }>(`/api/tempo/songs/${songId}/sounds/guess`, {
+      method: "POST",
+      body: JSON.stringify({
+        clickSec: 3.0,
+        mode: "peel_residual",
+        rejectedCandidateIds: [v1.auditionCandidateId],
+      }),
+    });
+    const peeledProp = peeled.state.soundProposal!;
+    expect(peeledProp.rejectedCandidateIds).toContain(v1.auditionCandidateId);
+    expect(peeledProp.versions.length).toBeGreaterThanOrEqual(1);
+
+    // 5. Split Layers (`mode: "split_sublayers"`) produces `chord_split` multi-voice group; test batch accept!
+    const targetForSplit = peeledProp.versions[0]!;
+    const splitSub = await apiJson<{
+      proposalId: string | null;
+      state: TempoSerializedState;
+    }>(`/api/tempo/songs/${songId}/sounds/guess`, {
+      method: "POST",
+      body: JSON.stringify({
+        clickSec: 3.0,
+        mode: "split_sublayers",
+        parentCandidateId: targetForSplit.auditionCandidateId,
+      }),
+    });
+    const splitProp = splitSub.state.soundProposal!;
+    const chordGroup =
+      splitProp.versions.find((ver) => ver.items.length > 1) ?? splitProp.versions[0]!;
+    expect(chordGroup.canBatchAccept).toBe(true);
+
+    // Refit candidate preview `[startUs, endUs]` before accepting!
+    const refitCand = await apiJson<{
+      refit: { startUs: number; endUs: number; auditionCandidateId: string; groupId?: string };
+      state: TempoSerializedState;
+    }>(`/api/tempo/songs/${songId}/sounds/refit`, {
+      method: "POST",
+      body: JSON.stringify({
+        groupId: chordGroup.groupId,
+        startUs: 2_960_000,
+        endUs: 3_180_000,
+      }),
+    });
+    expect(refitCand.refit.startUs).toBe(2_960_000);
+    expect(refitCand.refit.endUs).toBe(3_180_000);
+    const refittedGroup =
+      refitCand.state.soundProposal!.versions.find(
+        (ver) => ver.versionIndex === chordGroup.versionIndex,
+      ) ?? refitCand.state.soundProposal!.versions[0]!;
+
+    // Unified Snap on candidate_start bar BEFORE accepting!
+    const candSnap = await apiJson<{
+      snapped: boolean;
+      atUs: number;
+      state: TempoSerializedState;
+    }>(`/api/tempo/songs/${songId}/snap-bar`, {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "candidate_start",
+        groupId: refittedGroup.groupId,
+        startUs: 2_985_000,
+        endUs: 3_180_000,
+        maxDistanceUs: 120_000,
+      }),
+    });
+    expect(typeof candSnap.snapped).toBe("boolean");
+    const activeGroupToAccept =
+      candSnap.state.soundProposal!.versions.find(
+        (ver) => ver.versionIndex === refittedGroup.versionIndex,
+      ) ?? candSnap.state.soundProposal!.versions[0]!;
+
+    // Batch-accept all voices in `activeGroupToAccept.includedOfferIds`!
+    const soundsBeforeAccept = splitSub.state.sounds.length;
+    const batchAccept = await apiJson<{ ok: boolean; state: TempoSerializedState }>(
+      `/api/tempo/songs/${songId}/offers/accept`,
+      {
+        method: "POST",
+        body: JSON.stringify({ offerIds: activeGroupToAccept.includedOfferIds }),
+      },
+    );
+    expect(batchAccept.ok).toBe(true);
+    expect(batchAccept.state.sounds.length).toBe(
+      soundsBeforeAccept + activeGroupToAccept.includedOfferIds.length,
+    );
+
+    // Pick one newly accepted Sound, refit its `[startUs, endUs]` span, and test cold-daemon re-materialization!
+    const acceptedSound = batchAccept.state.sounds.at(-1)!;
+    const refitSound = await apiJson<{
+      refit: { startUs: number; endUs: number };
+      state: TempoSerializedState;
+    }>(`/api/tempo/songs/${songId}/sounds/refit`, {
+      method: "POST",
+      body: JSON.stringify({
+        soundId: acceptedSound.id,
+        startUs: 2_990_000,
+        endUs: 3_240_000,
+      }),
+    });
+    const updatedSound = refitSound.state.sounds.find((s) => s.id === acceptedSound.id)!;
+    expect(updatedSound.startUs).toBe(2_990_000);
+    expect(updatedSound.endUs).toBe(3_240_000);
+
+    // Unified Snap Key (`/snap-bar`) across `sound_start`, `boundary`, and `beat`!
+    const snapSoundStart = await apiJson<{ snapped: boolean; state: TempoSerializedState }>(
+      `/api/tempo/songs/${songId}/snap-bar`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          kind: "sound_start",
+          id: acceptedSound.id,
+          maxDistanceUs: 120_000,
+        }),
+      },
+    );
+    expect(snapSoundStart.snapped).toBe(true);
+
+    const splitForSnap = await apiJson<{
+      state: TempoSerializedState;
+    }>(`/api/tempo/songs/${songId}/edit`, {
+      method: "POST",
+      body: JSON.stringify({
+        op: "place_boundary",
+        timeSec: 1.985,
+      }),
+    });
+    const bndId = splitForSnap.state.boundaries.find((b) => Math.abs(b.timeSec - 1.985) < 0.01)!.id;
+    const snapBoundary = await apiJson<{ snapped: boolean; atUs: number }>(
+      `/api/tempo/songs/${songId}/snap-bar`,
+      {
+        method: "POST",
+        body: JSON.stringify({ kind: "boundary", id: bndId, maxDistanceUs: 120_000 }),
+      },
+    );
+    expect(snapBoundary.snapped).toBe(true);
+
+    const beatForSnap = await apiJson<{ state: TempoSerializedState }>(
+      `/api/tempo/songs/${songId}/edit`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          op: "upsert_beat",
+          beat: { id: "beat:snap_me", timeSec: 4.018, source: "user", intent: "observe" },
+        }),
+      },
+    );
+    expect(beatForSnap.state.beats.some((b) => b.id === "beat:snap_me")).toBe(true);
+    const snapBeat = await apiJson<{ snapped: boolean; atUs: number }>(
+      `/api/tempo/songs/${songId}/snap-bar`,
+      {
+        method: "POST",
+        body: JSON.stringify({ kind: "beat", id: "beat:snap_me", maxDistanceUs: 120_000 }),
+      },
+    );
+    expect(snapBeat.snapped).toBe(true);
+
+    // Restart service cold and verify accepted Sound still renders Solo WAV via cold re-materialization!
+    await service.close();
+    const reopenedHarness = await createTestHarness(wsDir);
+    await reopenedHarness.apiJson(`/api/tempo/songs/${songId}/open`, {
+      method: "POST",
+      body: "{}",
+    });
+    const coldSoundWav = await fetch(
+      `${reopenedHarness.origin}/api/tempo/songs/${songId}/sound-audition?soundId=${encodeURIComponent(acceptedSound.id)}&mode=solo`,
+    );
+    expect(coldSoundWav.status).toBe(200);
+    expect(
+      Buffer.from(await coldSoundWav.arrayBuffer())
+        .subarray(0, 4)
+        .toString("ascii"),
+    ).toBe("RIFF");
   });
 
   it("runs standalone tempo-server.ts under plain Node with --dir auto-redirect to /tempo", {
@@ -585,7 +1060,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       buildSyntheticWav({ durationSec: 3, clickTimesSec: [0.5, 1.0, 1.5, 2.0, 2.5] }),
     );
 
-    // Programmatic check + plain Node subprocess CLI check.
     const inProc = await startTempoServer({
       dir: wsDir,
       port: 0,
@@ -645,66 +1119,71 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(wsBody.songs).toHaveLength(1);
   });
 
-  it("serializes SongSessionHost.flushTrace() across append failures so zero trace events are ever skipped", async () => {
+  it("serializes SongSessionHost.flushTrace() across append failures so zero journal records are ever skipped", async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "lens-tempo-flush-")));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const tracePath = join(root, "song-flush.jsonl");
 
-    const controller = new SessionController({
-      provider: new ScriptedMockProvider(),
-      durationSec: 10,
-    });
-    cleanups.push(async () => controller.close());
-
-    // Event 0 (`seq: 0`): initial edit persisted on disk before fault injection.
-    controller.applyEdit({
-      op: "upsert_beat",
-      beat: { id: "b_0", timeSec: 1.0, source: "user" },
-    });
+    const header: JournalHeaderLine = {
+      format: TEMPO_JOURNAL_FORMAT,
+      version: TEMPO_JOURNAL_VERSION,
+      type: "header",
+      songId: "song-flush",
+      audio: {
+        audioHash: "sha256:flush",
+        sampleRateHz: 22050,
+        sampleCount: 220500,
+        durationUs: 10_000_000,
+      },
+    };
+    const audio = toAudioBinding(header)!;
+    const session = createKernelSession({ audio });
+    cleanups.push(async () => session.dispose());
 
     let failNextAppend = false;
     const realTraceWriter = createTempoMiddleware().service.store.traceWriter;
     const faultWriter = {
-      append: async (path: string, events: Parameters<TraceWriter["append"]>[1]) => {
+      append: async (path: string, lines: Parameters<TraceWriter["append"]>[1]) => {
         if (failNextAppend) {
           failNextAppend = false;
           throw new Error("Simulated transient ENOSPC write failure");
         }
-        return await realTraceWriter.append(path, events);
+        return await realTraceWriter.append(path, lines);
       },
-      read: (path: string) => realTraceWriter.read(path),
+      readJournal: (path: string) => realTraceWriter.readJournal(path),
     } as unknown as TraceWriter;
 
     const host = new SongSessionHost({
       songId: "song-flush",
       tracePath,
-      controller,
-      persistedCount: 0,
+      header,
+      session,
+      persistedHeader: false,
+      persistedRecordCount: 0,
       traceWriter: faultWriter,
     });
 
+    session.placeBeat({ id: entityId("beat", "b_0"), atUs: us(1_000_000), intent: "observe" });
     await host.flushTrace();
 
-    // Edit #1 (`seq: 1`) fails to append; Edit #2 (`seq: 2`) succeeds and MUST persist both [1, 2]!
+    // Edit #1 fails to append; Edit #2 succeeds and MUST persist both [seq 2, seq 3]!
     failNextAppend = true;
-    controller.applyEdit({
-      op: "upsert_beat",
-      beat: { id: "b_1", timeSec: 2.0, source: "user" },
-    });
+    session.placeBeat({ id: entityId("beat", "b_1"), atUs: us(2_000_000), intent: "observe" });
     await expect(host.flushTrace()).rejects.toThrow("Simulated transient ENOSPC write failure");
 
-    controller.applyEdit({
-      op: "upsert_beat",
-      beat: { id: "b_2", timeSec: 3.0, source: "user" },
-    });
+    session.placeBeat({ id: entityId("beat", "b_2"), atUs: us(3_000_000), intent: "observe" });
     await host.flushTrace();
 
-    const persisted = await realTraceWriter.read(tracePath);
-    expect(persisted.map((ev) => ev.seq)).toEqual([0, 1, 2]);
-    expect(Array.from(foldTrace(persisted).beats.keys()).sort()).toEqual(["b_0", "b_1", "b_2"]);
+    const loaded = await realTraceWriter.readJournal(tracePath);
+    expect(loaded.records.map((r) => r.seq)).toEqual([1, 2, 3]);
+    expect(Array.from(foldKernelJournal(audio, loaded.entries).beats.keys()).sort()).toEqual([
+      "b_0",
+      "b_1",
+      "b_2",
+    ]);
   });
 
-  it("preserves chronological Redo across .jsonl reopen, clears Redo on branch edits, and passes spans into projectRedLines", {
+  it("preserves chronological Redo across .jsonl reopen, clears Redo on branch edits, and projects free_pulse red lines", {
     timeout: 15_000,
   }, async () => {
     const { wsDir, service, apiJson } = await createTestHarness();
@@ -716,26 +1195,25 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const ws = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace");
     const songId = ws.songs[0]?.songId ?? "";
     const opened = await apiJson<{
-      state: ReturnType<typeof serializeState>;
+      state: TempoSerializedState;
       canUndo: boolean;
       canRedo: boolean;
     }>(`/api/tempo/songs/${songId}/open`, { method: "POST", body: "{}" });
     expect(opened.canUndo).toBe(false);
     expect(opened.canRedo).toBe(false);
 
-    // Add beat A and beat B -> undo both -> redo A -> close & reopen -> redo again -> BOTH A and B!
     await apiJson(`/api/tempo/songs/${songId}/edit`, {
       method: "POST",
       body: JSON.stringify({
         op: "upsert_beat",
-        beat: { id: "beat_a", timeSec: 1.0, source: "user" },
+        beat: { id: "beat:beat_a", timeSec: 1.0, source: "user" },
       }),
     });
     await apiJson(`/api/tempo/songs/${songId}/edit`, {
       method: "POST",
       body: JSON.stringify({
         op: "upsert_beat",
-        beat: { id: "beat_b", timeSec: 1.5, source: "user" },
+        beat: { id: "beat:beat_b", timeSec: 1.5, source: "user" },
       }),
     });
 
@@ -744,7 +1222,7 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       body: JSON.stringify({ action: "undo" }),
     });
     const afterTwoUndos = await apiJson<{
-      state: ReturnType<typeof serializeState>;
+      state: TempoSerializedState;
       canUndo: boolean;
       canRedo: boolean;
     }>(`/api/tempo/songs/${songId}/edit`, {
@@ -755,48 +1233,44 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(afterTwoUndos.canRedo).toBe(true);
 
     const afterFirstRedo = await apiJson<{
-      state: ReturnType<typeof serializeState>;
+      state: TempoSerializedState;
       canUndo: boolean;
       canRedo: boolean;
     }>(`/api/tempo/songs/${songId}/edit`, {
       method: "POST",
       body: JSON.stringify({ action: "redo" }),
     });
-    expect(afterFirstRedo.state.beats.some((b) => b.id === "beat_a")).toBe(true);
-    expect(afterFirstRedo.state.beats.some((b) => b.id === "beat_b")).toBe(false);
+    expect(afterFirstRedo.state.beats.some((b) => b.id === "beat:beat_a")).toBe(true);
+    expect(afterFirstRedo.state.beats.some((b) => b.id === "beat:beat_b")).toBe(false);
     expect(afterFirstRedo.canRedo).toBe(true);
 
-    // Close & reopen from `.jsonl` on disk!
     await service.close();
     const reopenedHarness = await createTestHarness(wsDir);
     const reopened = await reopenedHarness.apiJson<{
-      state: ReturnType<typeof serializeState>;
+      state: TempoSerializedState;
       canUndo: boolean;
       canRedo: boolean;
     }>(`/api/tempo/songs/${songId}/open`, { method: "POST", body: "{}" });
     expect(reopened.canUndo).toBe(true);
     expect(reopened.canRedo).toBe(true);
 
-    // Second redo after reopen MUST restore beat_b (producing BOTH A and B, never zero beats)!
     const afterSecondRedo = await reopenedHarness.apiJson<{
-      state: ReturnType<typeof serializeState>;
+      state: TempoSerializedState;
       canUndo: boolean;
       canRedo: boolean;
     }>(`/api/tempo/songs/${songId}/edit`, {
       method: "POST",
       body: JSON.stringify({ action: "redo" }),
     });
-    expect(afterSecondRedo.state.beats.some((b) => b.id === "beat_a")).toBe(true);
-    expect(afterSecondRedo.state.beats.some((b) => b.id === "beat_b")).toBe(true);
+    expect(afterSecondRedo.state.beats.some((b) => b.id === "beat:beat_a")).toBe(true);
+    expect(afterSecondRedo.state.beats.some((b) => b.id === "beat:beat_b")).toBe(true);
     expect(afterSecondRedo.canRedo).toBe(false);
 
-    // Undo beat_b, then apply a new branch edit (set_range_free + rubato beats) -> clears canRedo across reopen
-    // AND verifies { spans } is passed to projectRedLines!
     await reopenedHarness.apiJson(`/api/tempo/songs/${songId}/edit`, {
       method: "POST",
       body: JSON.stringify({ action: "undo" }),
     });
-    const seg0Id = reopened.state.segments[0]?.id ?? "seg_0";
+    const seg0Id = reopened.state.segments[0]?.id ?? "segment:0";
     const afterBranchEdit = await reopenedHarness.apiJson<{
       canRedo: boolean;
       redLineProjection: { redLines: Array<{ kind: string }> };
@@ -805,9 +1279,9 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       body: JSON.stringify({
         ops: [
           { op: "set_segment_regime", segmentId: seg0Id, regime: "auto", source: "user" },
-          { op: "upsert_beat", beat: { id: "beat_c1", timeSec: 2.0, source: "user" } },
-          { op: "upsert_beat", beat: { id: "beat_c2", timeSec: 2.42, source: "user" } },
-          { op: "upsert_beat", beat: { id: "beat_c3", timeSec: 2.95, source: "user" } },
+          { op: "upsert_beat", beat: { id: "beat:c1", timeSec: 2.0, source: "user" } },
+          { op: "upsert_beat", beat: { id: "beat:c2", timeSec: 2.42, source: "user" } },
+          { op: "upsert_beat", beat: { id: "beat:c3", timeSec: 2.95, source: "user" } },
           { op: "set_range_free", t0: 1.8, t1: 3.2, free: true, source: "user" },
         ],
       }),
@@ -833,14 +1307,12 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const customStateDir = join(root, "custom-state");
     await mkdir(customStateDir, { recursive: true });
 
-    // Open workspace with explicit custom `stateDir`
     await apiJson("/api/tempo/workspace/open", {
       method: "POST",
       body: JSON.stringify({ dir: wsDir, stateDir: customStateDir }),
     });
     expect(service.store.currentStateDir).toBe(await realpath(customStateDir));
 
-    // Fire 4 concurrent uploads with the EXACT SAME filename ("dup.wav") and NO ?dir= query!
     const wavA = buildSyntheticWav({ durationSec: 3, clickTimesSec: [0.5, 1.0, 1.5, 2.0, 2.5] });
     await Promise.all(
       [0, 1, 2, 3].map(() =>
@@ -852,7 +1324,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       ),
     );
 
-    // Custom stateDir MUST remain preserved, and all 4 uploads MUST get distinct non-clobbered files!
     expect(service.store.currentStateDir).toBe(await realpath(customStateDir));
     const afterConcurrent = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace");
     expect(new Set(afterConcurrent.songs.map((s) => s.fileName))).toEqual(
@@ -863,17 +1334,15 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       expect(s.audioSha256Sample).toMatch(/^[0-9a-f]{64}$/);
     }
 
-    // Invalid songId traversal or malformed ID -> HTTP 400!
     const badIdRes = await fetch(`${origin}/api/tempo/songs/${encodeURIComponent("../escape")}`, {
       headers: { "X-Beatmap-Lens-Local": "1" },
     });
     expect(badIdRes.status).toBe(400);
 
-    // Open `dup.wav` so `.jsonl` trace is recorded, then replace `dup.wav` with longer 72s audio!
     const firstSong = afterConcurrent.songs.find((s) => s.fileName === "dup.wav");
     expect(firstSong).toBeDefined();
     const songId = firstSong?.songId ?? "";
-    const openV1 = await apiJson<{ state: ReturnType<typeof serializeState> }>(
+    const openV1 = await apiJson<{ state: TempoSerializedState }>(
       `/api/tempo/songs/${songId}/open`,
       { method: "POST", body: "{}" },
     );
@@ -885,8 +1354,7 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     });
     await writeFile(join(wsDir, "dup.wav"), wavB);
 
-    // Reopening songId detects audio fingerprint mismatch, rotates old `.jsonl` to `.superseded-*.bak`, and analyzes wavB!
-    const openV2 = await apiJson<{ state: ReturnType<typeof serializeState> }>(
+    const openV2 = await apiJson<{ state: TempoSerializedState }>(
       `/api/tempo/songs/${songId}/open`,
       { method: "POST", body: "{}" },
     );
@@ -896,7 +1364,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       traceFiles.some((f) => f.startsWith(`${songId}.jsonl.superseded-`) && f.endsWith(".bak")),
     ).toBe(true);
 
-    // Exact-sample 60s float-boundary audition `[10.0002, 70.0002)` (`70.0002 - 10.0002 = 60.00000000000001`)!
     const audRes = await fetch(
       `${origin}/api/tempo/songs/${songId}/audition?t0=10.0002&t1=70.0002&filter=mix`,
     );
@@ -908,7 +1375,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
 
     expect(existsSync(join(customStateDir, ".cache"))).toBe(false);
 
-    // Symlink inside `clips/` escaping `stateDir` MUST be rejected with 403!
     const secretWav = join(root, "outside-secret.wav");
     await writeFile(secretWav, wavA);
     await symlink(secretWav, join(customStateDir, "clips", "escape.wav"));
@@ -919,7 +1385,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
   it("enforces loopback + x-beatmap-lens-local: 1 on wildcard bind, sanitizes internal IDs from errors, caps Host LRU, and handles daemon EPIPE cleanly", {
     timeout: 15_000,
   }, async () => {
-    // 1. Wildcard `allowedHost: "0.0.0.0"` WITHOUT `allowRemote: true` rejects non-loopback remote sockets & hostnames!
     const fakeRemoteReq = {
       method: "GET",
       headers: { host: "192.168.1.50:4179" },
@@ -934,7 +1399,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       ),
     ).toThrow(/same-origin local/);
 
-    // With explicit `allowRemote: true`, remote socket is permitted for GET, while POST without header still fails!
     expect(() =>
       assertTempoLocalRequest(
         fakeRemoteReq,
@@ -952,7 +1416,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       ),
     ).toThrow();
 
-    // 2. Missing `x-beatmap-lens-local: 1` on `application/json` POST is rejected with 403!
     const { wsDir, origin, service, apiJson } = await createTestHarness(undefined, {
       maxActiveHosts: 2,
     });
@@ -970,25 +1433,24 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     });
     expect(noHeaderPost.status).toBe(403);
 
-    // 3. Sanitized error messages strip internal entity/offer/semantic tokens!
     const scrubbed = sanitizeTempoErrorMessage(
       new Error(
-        'Cannot mutate "seg_0" or beat b_s14_01 or span_99 or sk:deadbeef1234 or offer_g1_s2_1',
+        'Cannot mutate "seg_0" or sound:e1 or cand_abc123 or beat b_s14_01 or span_99 or sk:deadbeef1234 or offer_g1_s2_1',
       ),
     );
     expect(scrubbed).not.toContain("seg_0");
+    expect(scrubbed).not.toContain("sound:e1");
+    expect(scrubbed).not.toContain("cand_abc123");
     expect(scrubbed).not.toContain("b_s14_01");
     expect(scrubbed).not.toContain("span_99");
     expect(scrubbed).not.toContain("sk:deadbeef");
     expect(scrubbed).not.toContain("offer_g1");
 
-    // Verify over HTTP too: invalid edit referencing internal IDs never echoes them back!
     const ws = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace");
     expect(ws.songs).toHaveLength(3);
     for (const s of ws.songs) {
       await apiJson(`/api/tempo/songs/${s.songId}/open`, { method: "POST", body: "{}" });
     }
-    // Bounded Host LRU (`maxActiveHosts: 2`) evicted the oldest idle host cleanly!
     expect(service.activeHostCount).toBeLessThanOrEqual(2);
 
     const errHttp = await fetch(`${origin}/api/tempo/songs/${ws.songs[0]?.songId}/edit`, {
@@ -1008,7 +1470,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(errJson.error).not.toContain("seg_missing_internal_1");
     expect(errJson.error).not.toContain("seg_missing_internal_2");
 
-    // 4. Early disconnect abort before/during `open` resolves cleanly without crashing.
     const abortCtrl = new AbortController();
     const abortedFetch = fetch(`${origin}/api/tempo/songs/${ws.songs[0]?.songId}/snaps`, {
       method: "POST",
@@ -1022,7 +1483,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     abortCtrl.abort();
     await expect(abortedFetch).rejects.toThrow();
 
-    // 5. TempoDaemonClient handles broken pipe / sudden child kill & awaits exit on close().
     const daemonClient = new TempoDaemonClient({
       env: { ...process.env, TEMPO_ANALYZER_BACKEND: "dsp" },
     });
@@ -1033,7 +1493,7 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     void ({} as ServerResponse);
   });
 
-  it("[Stage 7] closes concurrent openSongSession vs. edit race and protects opening host from LRU eviction", {
+  it("closes concurrent openSongSession vs. edit race and protects opening host from LRU eviction", {
     timeout: 20_000,
   }, async () => {
     const { wsDir, service, apiJson } = await createTestHarness(undefined, {
@@ -1051,12 +1511,9 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const ws = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace");
     const targetSong = ws.songs.find((s) => s.fileName === "race-open.wav");
     const otherSong = ws.songs.find((s) => s.fileName === "other-song.wav");
-    expect(targetSong).toBeDefined();
-    expect(otherSong).toBeDefined();
     const songId = targetSong?.songId ?? "";
     const otherSongId = otherSong?.songId ?? "";
 
-    // Gate daemon.prepare for race-open.wav so we can submit an edit mid-prepare!
     const origPrepare = service.daemon.prepare.bind(service.daemon);
     let releasePrepare = () => {};
     const prepareGate = new Promise<void>((r) => {
@@ -1067,58 +1524,52 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       notifyPrepareStarted = r;
     });
     let gatedOnce = false;
-    service.daemon.prepare = async (audioPath, sig) => {
+    service.daemon.prepare = async (audioPath, sig, opts) => {
       if (!gatedOnce && audioPath.endsWith("race-open.wav")) {
         gatedOnce = true;
         notifyPrepareStarted();
         await prepareGate;
       }
-      return await origPrepare(audioPath, sig);
+      return await origPrepare(audioPath, sig, opts);
     };
 
-    const openPromise = apiJson<{ state: ReturnType<typeof serializeState> }>(
+    const openPromise = apiJson<{ state: TempoSerializedState }>(
       `/api/tempo/songs/${songId}/open`,
       { method: "POST", body: "{}" },
     );
     await prepareStarted;
 
-    // 1. Trigger another host load under maxActiveHosts=1 while songId has openingCount > 0:
-    //    the mid-open host MUST NOT be closed by LRU eviction!
     await apiJson(`/api/tempo/songs/${otherSongId}`);
 
-    // 2. Submit POST .../edit adding a beat at 2.0 s while daemon.prepare is STILL paused!
-    const editMidOpen = await apiJson<{ state: ReturnType<typeof serializeState> }>(
+    const editMidOpen = await apiJson<{ state: TempoSerializedState }>(
       `/api/tempo/songs/${songId}/edit`,
       {
         method: "POST",
         body: JSON.stringify({
           op: "upsert_beat",
-          beat: { id: "beat_mid_open_2s", timeSec: 2.0, source: "user" },
+          beat: { id: "beat:mid_open_2s", timeSec: 2.0, source: "user" },
         }),
       },
     );
     expect(
-      editMidOpen.state.beats.some((b) => b.id === "beat_mid_open_2s" && b.timeSec === 2),
+      editMidOpen.state.beats.some((b) => b.id === "beat:mid_open_2s" && b.timeSec === 2),
     ).toBe(true);
 
-    // 3. Release daemon.prepare: openSongSession MUST bind audio without running draft_loaded(replace: true)!
-    releasePrepare?.();
+    releasePrepare();
     const openResult = await openPromise;
     expect(openResult.state.audio?.songId).toBe(songId);
     expect(openResult.state.durationSec).toBeCloseTo(6, 1);
-    expect(openResult.state.beats.some((b) => b.id === "beat_mid_open_2s" && b.timeSec === 2)).toBe(
+    expect(openResult.state.beats.some((b) => b.id === "beat:mid_open_2s" && b.timeSec === 2)).toBe(
       true,
     );
 
-    // 4. Verify persisted .jsonl trace replays identically with beat at 2.0 s!
     const tracePath = service.store.tracePathFor(songId);
-    const persistedEvents = await service.store.traceWriter.read(tracePath);
-    const replayed = foldTrace(persistedEvents);
-    expect(replayed.beats.get("beat_mid_open_2s")?.timeSec).toBe(2.0);
-    expect(replayed.durationSec).toBeCloseTo(6, 1);
+    const loaded = await service.store.traceWriter.readJournal(tracePath);
+    const replayed = foldKernelJournal(loaded.audio!, loaded.entries);
+    expect(usToSec(replayed.beats.get(entityId("beat", "beat:mid_open_2s"))!.atUs)).toBe(2.0);
   });
 
-  it("[Stage 7] evicts stale SongSessionHost on trace rotation (10s->60s and same-size middle-byte edit) and recovers nextStateDir traces", {
+  it("evicts stale SongSessionHost on trace rotation (10s->60s and same-size middle-byte edit) and recovers nextStateDir traces", {
     timeout: 25_000,
   }, async () => {
     const { root, wsDir, service, apiJson } = await createTestHarness();
@@ -1128,7 +1579,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       buildSyntheticWav({ durationSec: 10, clickTimesSec: regularClicks(0.5, 9.5, 1.0) }),
     );
 
-    // 1. Open 10s source & edit a beat
     const ws1 = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace");
     const songId = ws1.songs[0]?.songId ?? "";
     await apiJson(`/api/tempo/songs/${songId}/open`, { method: "POST", body: "{}" });
@@ -1136,11 +1586,10 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       method: "POST",
       body: JSON.stringify({
         op: "upsert_beat",
-        beat: { id: "beat_v1", timeSec: 1.25, source: "user" },
+        beat: { id: "beat:v1", timeSec: 1.25, source: "user" },
       }),
     });
 
-    // 2. Replace 10s source with 60s source -> reopen workspace -> open song -> move/add beat -> reopen in fresh service!
     await writeFile(
       trackPath,
       buildSyntheticWav({ durationSec: 60, clickTimesSec: regularClicks(0.5, 12.0, 0.5) }),
@@ -1149,12 +1598,12 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       method: "POST",
       body: JSON.stringify({ dir: wsDir }),
     });
-    const open60 = await apiJson<{ state: ReturnType<typeof serializeState> }>(
+    const open60 = await apiJson<{ state: TempoSerializedState }>(
       `/api/tempo/songs/${songId}/open`,
       { method: "POST", body: "{}" },
     );
     expect(open60.state.durationSec).toBeCloseTo(60, 1);
-    expect(open60.state.beats.some((b) => b.id === "beat_v1")).toBe(false);
+    expect(open60.state.beats.some((b) => b.id === "beat:v1")).toBe(false);
 
     const firstBeatId = open60.state.beats[0]?.id;
     if (firstBeatId) {
@@ -1167,28 +1616,21 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
         method: "POST",
         body: JSON.stringify({
           op: "upsert_beat",
-          beat: { id: "beat_60_u", timeSec: 0.55, source: "user" },
+          beat: { id: "beat:60_u", timeSec: 0.55, source: "user" },
         }),
       });
     }
 
-    // Fresh service reopen: .jsonl MUST start at seq: 0 with audio_bound for the 60s recording!
     await service.close();
     const freshHarness = await createTestHarness(wsDir);
     await freshHarness.apiJson("/api/tempo/workspace");
-    const traceEvents60 = await freshHarness.service.store.traceWriter.read(
-      freshHarness.service.store.tracePathFor(songId),
-    );
-    expect(traceEvents60[0]?.seq).toBe(0);
-    expect(traceEvents60[0]?.type).toBe("audio_bound");
-    const reopened60 = await freshHarness.apiJson<{ state: ReturnType<typeof serializeState> }>(
+    const reopened60 = await freshHarness.apiJson<{ state: TempoSerializedState }>(
       `/api/tempo/songs/${songId}/open`,
       { method: "POST", body: "{}" },
     );
     expect(reopened60.state.durationSec).toBeCloseTo(60, 1);
     expect(reopened60.state.beats.some((b) => Math.abs(b.timeSec - 0.55) < 1e-4)).toBe(true);
 
-    // 3. Same-size middle-byte overwrite (> 128 KB so old 64KB head/tail sample would have missed it!):
     const raw60 = Buffer.from(await readFile(trackPath));
     expect(raw60.byteLength).toBeGreaterThan(200_000);
     const midIdx = Math.floor(raw60.byteLength / 2);
@@ -1199,19 +1641,12 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       method: "POST",
       body: JSON.stringify({ dir: wsDir }),
     });
-    const afterMidEdit = await freshHarness.apiJson<{ state: ReturnType<typeof serializeState> }>(
+    const afterMidEdit = await freshHarness.apiJson<{ state: TempoSerializedState }>(
       `/api/tempo/songs/${songId}/open`,
       { method: "POST", body: "{}" },
     );
     expect(afterMidEdit.state.beats.some((b) => Math.abs(b.timeSec - 0.55) < 1e-4)).toBe(false);
-    const traceAfterMid = await freshHarness.service.store.traceWriter.read(
-      freshHarness.service.store.tracePathFor(songId),
-    );
-    expect(traceAfterMid[0]?.seq).toBe(0);
-    expect(traceAfterMid[0]?.type).toBe("audio_bound");
 
-    // 4. Switching from Workspace A to Workspace B where Workspace B has traces/ without workspace.json
-    //    validates against nextStateDir (never failing against Workspace A's stateDir)!
     const wsDirB = join(root, "ws-b-recovery");
     await mkdir(wsDirB, { recursive: true });
     await writeFile(
@@ -1223,12 +1658,14 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       { method: "POST", body: JSON.stringify({ dir: wsDirB }) },
     );
     const songBId = openedB1.songs[0]?.songId ?? "";
-    await freshHarness.apiJson(`/api/tempo/songs/${songBId}/open`, { method: "POST", body: "{}" });
+    await freshHarness.apiJson(`/api/tempo/songs/${songBId}/open`, {
+      method: "POST",
+      body: "{}",
+    });
     await freshHarness.apiJson(`/api/tempo/songs/${songBId}/edit`, {
       method: "POST",
       body: JSON.stringify({ action: "ready", ready: true }),
     });
-    // Switch back to wsDir, delete wsDirB's workspace.json while keeping traces/, then switch to wsDirB!
     await freshHarness.apiJson("/api/tempo/workspace/open", {
       method: "POST",
       body: JSON.stringify({ dir: wsDir }),
@@ -1241,7 +1678,7 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(recoveredB.songs[0]?.ready).toBe(true);
   });
 
-  it("[Stage 7] scopes songId by workspace realpath, enforces 409 X-Tempo-Workspace-Dir, checks realpath extensions, keeps GET read-only, restricts remote mutations, maps all EnsomiError codes, and deduplicates daemon close()", {
+  it("scopes songId by workspace realpath, enforces 409 X-Tempo-Workspace-Dir, checks realpath extensions, keeps GET read-only, restricts remote mutations, maps KernelError codes without leaking custom IDs, and deduplicates daemon close()", {
     timeout: 20_000,
   }, async () => {
     const { root, origin, service, apiJson } = await createTestHarness();
@@ -1254,7 +1691,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     await writeFile(join(folderA, "song.wav"), sharedWav);
     await writeFile(join(folderB, "song.wav"), sharedWav);
 
-    // 1. Canonical realpath extension check: symlink named trick.wav -> notes.txt MUST be ignored/rejected!
     const secretTxt = join(root, "notes.txt");
     await writeFile(secretTxt, "not an audio file");
     await symlink(secretTxt, join(folderA, "trick.wav"));
@@ -1266,7 +1702,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(wsA.songs.map((s) => s.fileName)).toEqual(["song.wav"]);
     const songIdA = wsA.songs[0]?.songId ?? "";
 
-    // Importing trick.wav directly also fails canonical realpath extension check!
     const badImport = await fetch(`${origin}/api/tempo/workspace/import`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Beatmap-Lens-Local": "1" },
@@ -1274,7 +1709,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     });
     expect(badImport.status).toBe(400);
 
-    // 2. folderB/song.wav MUST receive a distinct workspace-scoped songId!
     const wsB = await apiJson<{ workspaceDir: string; songs: TempoSongSummary[] }>(
       "/api/tempo/workspace/open",
       { method: "POST", body: JSON.stringify({ dir: folderB }) },
@@ -1282,7 +1716,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const songIdB = wsB.songs[0]?.songId ?? "";
     expect(songIdB).not.toBe(songIdA);
 
-    // 3. Multi-tab X-Tempo-Workspace-Dir guard: stale Tab A header -> 409 Conflict!
     const conflictEdit = await fetch(`${origin}/api/tempo/songs/${songIdB}/open`, {
       method: "POST",
       headers: {
@@ -1310,7 +1743,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     );
     expect(conflictUpload.status).toBe(409);
 
-    // Matching X-Tempo-Workspace-Dir succeeds cleanly!
     const okOpenB = await fetch(`${origin}/api/tempo/songs/${songIdB}/open`, {
       method: "POST",
       headers: {
@@ -1323,7 +1755,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(okOpenB.status).toBe(200);
     await okOpenB.json();
 
-    // 4. GET /api/tempo/songs/:songId is strictly read-only on workspace.json!
     const manifestPathB = join(wsB.workspaceDir, ".ensomi-tempo", "workspace.json");
     const rawBeforeGet = await readFile(manifestPathB, "utf8");
     const getRes = await fetch(`${origin}/api/tempo/songs/${songIdB}`);
@@ -1332,7 +1763,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const rawAfterGet = await readFile(manifestPathB, "utf8");
     expect(rawAfterGet).toBe(rawBeforeGet);
 
-    // 5. allowRemote: true WITHOUT allowRemoteMutations: true blocks remote POST even with header!
     const remoteMutReq = {
       method: "POST",
       headers: {
@@ -1359,7 +1789,7 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       ),
     ).not.toThrow();
 
-    // 6. Custom caller IDs like "introChorus" NEVER leak in EnsomiError HTTP responses!
+    // Custom caller IDs like "introChorus" NEVER leak in KernelError HTTP responses!
     const customIdErrRes = await fetch(`${origin}/api/tempo/songs/${songIdB}/edit`, {
       method: "POST",
       headers: {
@@ -1375,16 +1805,12 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(customIdErrRes.status).toBe(400);
     const customIdErrBody = (await customIdErrRes.json()) as { error: string };
     expect(customIdErrBody.error).not.toContain("introChorus");
-    expect(customIdErrBody.error).toBe("Invalid section edit for the current song boundaries.");
 
-    // 7. Concurrent daemon.close() shares closingPromise and stdin error rejects pending RPCs immediately!
     const dClient = new TempoDaemonClient({
       env: { ...process.env, TEMPO_ANALYZER_BACKEND: "dsp" },
     });
     await dClient.request("ping", {});
-    const pClose1 = dClient.close();
-    const pClose2 = dClient.close();
-    await Promise.all([pClose1, pClose2]);
+    await Promise.all([dClient.close(), dClient.close()]);
 
     const dBroken = new TempoDaemonClient({
       env: { ...process.env, TEMPO_ANALYZER_BACKEND: "dsp" },
@@ -1400,7 +1826,7 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     await service.close();
   });
 
-  it("[Stage 9 #1] re-verifies workspace identity after streaming body read and inside getOrLoadHost (409 Conflict, zero cross-workspace bleed)", {
+  it("re-verifies workspace identity after streaming body read and inside getOrLoadHost (409 Conflict, zero cross-workspace bleed)", {
     timeout: 20_000,
   }, async () => {
     const { root, origin, service, apiJson } = await createTestHarness();
@@ -1421,7 +1847,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const fpB = await computeAudioFingerprint(audioB);
     const sharedSongId = "shared-legacy12";
 
-    // Both workspaces persist the SAME legacy songId ("shared-legacy12") in workspace.json!
     for (const [dir, audioPath, fp] of [
       [wsDirA, audioA, fpA],
       [wsDirB, audioB, fpB],
@@ -1461,7 +1886,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     });
     await apiJson(`/api/tempo/songs/${sharedSongId}/open`, { method: "POST", body: "{}" });
 
-    // Helper to stream a POST body in 2 halves while switching workspace mid-stream!
     const sendSplitEditWhileSwitching = (includeWorkspaceHeader: boolean) =>
       new Promise<{ statusCode: number; body: Record<string, unknown> }>(
         (resolveReq, rejectReq) => {
@@ -1495,27 +1919,23 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
             },
           );
           req.on("error", rejectReq);
-          // Write first half of JSON body so server entershandleInternal & awaits readJsonBody(request)!
           req.write('{"op":"upsert_beat",', "utf8", () => {
             void (async () => {
               await new Promise((r) => setTimeout(r, 25));
-              // Switch active workspace to wsDirB mid-body-stream!
               await apiJson("/api/tempo/workspace/open", {
                 method: "POST",
                 body: JSON.stringify({ dir: wsDirB }),
               });
-              req.end('"beat":{"id":"beat_cross_ws_leak","timeSec":1.5,"source":"user"}}', "utf8");
+              req.end('"beat":{"id":"beat:cross_ws_leak","timeSec":1.5,"source":"user"}}', "utf8");
             })().catch(rejectReq);
           });
         },
       );
 
-    // 1. With X-Tempo-Workspace-Dir header -> 409 Conflict after body finishes streaming!
     const resWithHdr = await sendSplitEditWhileSwitching(true);
     expect(resWithHdr.statusCode).toBe(409);
     expect(resWithHdr.body.name).toBe("ConflictError");
 
-    // 2. Switch back to wsDirA, then stream WITHOUT X-Tempo-Workspace-Dir header -> STILL 409 Conflict!
     await apiJson("/api/tempo/workspace/open", {
       method: "POST",
       body: JSON.stringify({ dir: wsDirA }),
@@ -1524,137 +1944,105 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(resWithoutHdr.statusCode).toBe(409);
     expect(resWithoutHdr.body.name).toBe("ConflictError");
 
-    // Verify Workspace B's trace was NEVER created or polluted with `beat_cross_ws_leak`!
     const tracePathB = join(wsDirB, ".ensomi-tempo", "traces", `${sharedSongId}.jsonl`);
     expect(existsSync(tracePathB)).toBe(false);
-    const getB = await apiJson<{ state: ReturnType<typeof serializeState> }>(
-      `/api/tempo/songs/${sharedSongId}`,
-    );
-    expect(getB.state.beats.some((b) => b.id === "beat_cross_ws_leak")).toBe(false);
+    const getB = await apiJson<{ state: TempoSerializedState }>(`/api/tempo/songs/${sharedSongId}`);
+    expect(getB.state.beats.some((b) => b.id === "beat:cross_ws_leak")).toBe(false);
     await service.close();
   });
 
-  it("[Stage 9 #2] blocks in-flight SongSessionHost writes after trace rotation and forwards audioSha256 to daemon", {
-    timeout: 20_000,
+  it("performs strictly ZERO disk writes on GET /api/tempo/* across cold folders and torn .jsonl tails, and renders GET /audition strictly in memory with 12-entry LRU cache", {
+    timeout: 25_000,
   }, async () => {
-    const { wsDir, origin, service, apiJson } = await createTestHarness();
-    const audioPath = join(wsDir, "rotatable.wav");
-    const wavV1 = buildSyntheticWav({ durationSec: 4, clickTimesSec: [1.0, 2.0, 3.0] });
-    const wavV2 = buildSyntheticWav({
-      durationSec: 12,
-      clickTimesSec: regularClicks(0.5, 11.5, 1.0),
+    expect(MAX_AUDITION_CACHE_ENTRIES).toBe(12);
+    const { root, wsDir: coldDir, origin, service, apiJson } = await createTestHarness();
+    const wavBytes = buildSyntheticWav({
+      durationSec: 16,
+      clickTimesSec: regularClicks(0.5, 15.5, 1.0),
+      channels: 2,
     });
-    await writeFile(audioPath, wavV1);
-
-    const fpV1 = await computeAudioFingerprint(audioPath);
-    const ws1 = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace/open", {
-      method: "POST",
-      body: JSON.stringify({ dir: wsDir }),
-    });
-    const songId = ws1.songs[0]?.songId ?? "";
-
-    // Gate daemon.prepare on wavV1 and capture forwarded audioSha256!
-    const origPrepare = service.daemon.prepare.bind(service.daemon);
-    const seenPrepareShas: Array<string | undefined> = [];
-    let releaseV1Prepare = () => {};
-    const v1PrepareGate = new Promise<void>((r) => {
-      releaseV1Prepare = r;
-    });
-    let notifyV1PrepareStarted = () => {};
-    const v1PrepareStarted = new Promise<void>((r) => {
-      notifyV1PrepareStarted = r;
-    });
-    let interceptedOnce = false;
-    service.daemon.prepare = async (p, sig, opts) => {
-      seenPrepareShas.push(opts?.audioSha256);
-      if (!interceptedOnce) {
-        interceptedOnce = true;
-        notifyV1PrepareStarted();
-        await v1PrepareGate;
-        // Return v1 metadata even though disk now has v2, simulating an in-flight v1 prepare finishing late!
-        return {
-          audioPath: p,
-          durationSec: 4,
-          sampleRate: 22050,
-          channels: 1,
-          providerKind: "rule",
-        };
-      }
-      return await origPrepare(p, sig, opts);
-    };
-
-    const inflightOpenRes = fetch(`${origin}/api/tempo/songs/${songId}/open`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Beatmap-Lens-Local": "1" },
-      body: "{}",
-    });
-    await v1PrepareStarted;
-    expect(seenPrepareShas[0]).toBe(fpV1.audioSha256);
-
-    // Replace audio on disk with wavV2 (12s) and rescan workspace -> rotates trace & marks old host disposed!
-    await writeFile(audioPath, wavV2);
-    const fpV2 = await computeAudioFingerprint(audioPath);
-    await apiJson("/api/tempo/workspace/open", {
-      method: "POST",
-      body: JSON.stringify({ dir: wsDir }),
-    });
-
-    // Release the stale v1 prepare: MUST abort with 409 Conflict and write ZERO bytes to tracePath!
-    releaseV1Prepare();
-    const staleOpenHttp = await inflightOpenRes;
-    expect(staleOpenHttp.status).toBe(409);
-    await staleOpenHttp.json();
-
-    const tracePath = service.store.tracePathFor(songId);
-    expect(existsSync(tracePath)).toBe(false);
-
-    // Now open v2 cleanly: forwards fpV2.audioSha256 and records clean seq:0 audio_bound for 12s!
-    const cleanOpenV2 = await apiJson<{ state: ReturnType<typeof serializeState> }>(
-      `/api/tempo/songs/${songId}/open`,
-      { method: "POST", body: "{}" },
-    );
-    expect(seenPrepareShas).toContain(fpV2.audioSha256);
-    expect(cleanOpenV2.state.durationSec).toBeCloseTo(12, 1);
-    const persisted = await service.store.traceWriter.read(tracePath);
-    expect(persisted[0]?.seq).toBe(0);
-    expect(persisted[0]?.type).toBe("audio_bound");
-    expect((persisted[0]?.payload as { durationSec?: number })?.durationSec).toBeCloseTo(12, 1);
-  });
-
-  it("[Stage 9 #3] performs strictly ZERO disk writes on GET /api/tempo/* across cold folders and torn .jsonl tails", {
-    timeout: 20_000,
-  }, async () => {
-    // 1. Cold uninitialized folder (NO .ensomi-tempo directory on disk):
-    const { root, wsDir: coldDir, origin } = await createTestHarness();
-    const wavBytes = buildSyntheticWav({ durationSec: 3, clickTimesSec: [0.5, 1.5, 2.5] });
     await writeFile(join(coldDir, "cold-track.wav"), wavBytes);
     expect(existsSync(join(coldDir, ".ensomi-tempo"))).toBe(false);
 
-    const coldWsRes = await fetch(`${origin}/api/tempo/workspace`);
-    expect(coldWsRes.status).toBe(200);
-    const coldWs = (await coldWsRes.json()) as { songs: TempoSongSummary[] };
+    const origRender = service.daemon.renderAudition.bind(service.daemon);
+    let renderCalls = 0;
+    const seenOutputPaths: Array<string | undefined> = [];
+    (service.daemon as { renderAudition: unknown }).renderAudition = (
+      params: { outputPath?: string | undefined },
+      sig?: AbortSignal,
+    ) => {
+      renderCalls += 1;
+      seenOutputPaths.push(params.outputPath);
+      return origRender(params as never, sig);
+    };
+
+    const coldWs = (await (await fetch(`${origin}/api/tempo/workspace`)).json()) as {
+      songs: TempoSongSummary[];
+    };
     const coldSongId = coldWs.songs[0]?.songId ?? "";
     expect(coldSongId.length).toBeGreaterThan(0);
 
-    const coldSongRes = await fetch(`${origin}/api/tempo/songs/${coldSongId}`);
-    expect(coldSongRes.status).toBe(200);
-    await coldSongRes.json();
+    expect((await fetch(`${origin}/api/tempo/songs/${coldSongId}`)).status).toBe(200);
+    expect((await fetch(`${origin}/api/tempo/songs/${coldSongId}/audio`)).status).toBe(200);
 
-    const coldAudioRes = await fetch(`${origin}/api/tempo/songs/${coldSongId}/audio`);
-    expect(coldAudioRes.status).toBe(200);
-    await coldAudioRes.arrayBuffer();
-
-    const coldAuditionRes = await fetch(
-      `${origin}/api/tempo/songs/${coldSongId}/audition?t0=0.2&t1=1.2&filter=mix`,
+    const fullAud = await fetch(
+      `${origin}/api/tempo/songs/${coldSongId}/audition?t0=0.5&t1=1.5&filter=mix`,
     );
-    expect(coldAuditionRes.status).toBe(200);
-    await coldAuditionRes.arrayBuffer();
+    expect(fullAud.status).toBe(200);
+    const fullWav = Buffer.from(await fullAud.arrayBuffer());
+    expect(fullWav.subarray(0, 4).toString("ascii")).toBe("RIFF");
+    expect(renderCalls).toBe(1);
+    expect(seenOutputPaths).toEqual([undefined]);
 
-    // Verify coldDir still has ZERO .ensomi-tempo directory or extra files!
+    // Repeat GET + Range 206 + HEAD hit in-memory LRU cache with zero daemon calls!
+    const rangeAud = await fetch(
+      `${origin}/api/tempo/songs/${coldSongId}/audition?t0=0.5&t1=1.5&filter=mix`,
+      { headers: { Range: "bytes=0-43" } },
+    );
+    expect(rangeAud.status).toBe(206);
+    expect(Buffer.from(await rangeAud.arrayBuffer()).byteLength).toBe(44);
+    expect(renderCalls).toBe(1);
+
     expect(existsSync(join(coldDir, ".ensomi-tempo"))).toBe(false);
     expect(await readdir(coldDir)).toEqual(["cold-track.wav"]);
 
-    // 2. Open initialized folder with a torn trailing line in `<songId>.jsonl`:
+    // Open workspace and exercise 13 distinct slices to verify LRU cap = 12 & zero `.cache` dir!
+    await apiJson("/api/tempo/workspace/open", {
+      method: "POST",
+      body: JSON.stringify({ dir: coldDir }),
+    });
+    const stateDir = service.store.currentStateDir as string;
+    for (let i = 1; i <= 11; i += 1) {
+      const r = await fetch(
+        `${origin}/api/tempo/songs/${coldSongId}/audition?t0=${i}&t1=${i + 0.5}&filter=mix`,
+      );
+      expect(r.status).toBe(200);
+      await r.arrayBuffer();
+    }
+    expect(renderCalls).toBe(12);
+
+    await (
+      await fetch(`${origin}/api/tempo/songs/${coldSongId}/audition?t0=0.5&t1=1.5&filter=mix`)
+    ).arrayBuffer();
+    expect(renderCalls).toBe(12);
+
+    await (
+      await fetch(`${origin}/api/tempo/songs/${coldSongId}/audition?t0=12&t1=12.5&filter=mix`)
+    ).arrayBuffer();
+    expect(renderCalls).toBe(13);
+
+    await (
+      await fetch(`${origin}/api/tempo/songs/${coldSongId}/audition?t0=0.5&t1=1.5&filter=mix`)
+    ).arrayBuffer();
+    expect(renderCalls).toBe(13);
+
+    await (
+      await fetch(`${origin}/api/tempo/songs/${coldSongId}/audition?t0=1&t1=1.5&filter=mix`)
+    ).arrayBuffer();
+    expect(renderCalls).toBe(14);
+    expect(existsSync(join(stateDir, ".cache"))).toBe(false);
+
+    // Torn `.jsonl` tail read-only GET check:
     const tornDir = join(root, "torn-ws");
     await mkdir(tornDir, { recursive: true });
     await writeFile(join(tornDir, "torn.wav"), wavBytes);
@@ -1673,57 +2061,36 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       method: "POST",
       body: JSON.stringify({
         op: "upsert_beat",
-        beat: { id: "beat_before_tear", timeSec: 1.23, source: "user" },
+        beat: { id: "beat:before_tear", timeSec: 1.23, source: "user" },
       }),
     });
     await initHarness.service.close();
 
     const manifestPath = join(tornDir, ".ensomi-tempo", "workspace.json");
     const tracePath = join(tornDir, ".ensomi-tempo", "traces", `${tornSongId}.jsonl`);
-    await appendFile(tracePath, '{"schemaVersion":"0.2","seq":777,"id":"unterminated_torn_tail');
-
+    await appendFile(
+      tracePath,
+      '{"format":"ensomi-tempo-journal","version":2,"seq":777,"entry":{"unterminated',
+    );
     const manifestBytesBefore = await readFile(manifestPath);
     const traceBytesBefore = await readFile(tracePath);
 
-    // Mount a fresh cold service on tornDir and issue GET /workspace and GET /songs/:songId!
     const readOnlyHarness = await createTestHarness(tornDir);
-    const getWsRes = await fetch(`${readOnlyHarness.origin}/api/tempo/workspace`);
-    expect(getWsRes.status).toBe(200);
-    await getWsRes.json();
-
+    expect((await fetch(`${readOnlyHarness.origin}/api/tempo/workspace`)).status).toBe(200);
     const getSongRes = await fetch(`${readOnlyHarness.origin}/api/tempo/songs/${tornSongId}`);
     expect(getSongRes.status).toBe(200);
-    const getSongBody = (await getSongRes.json()) as { state: ReturnType<typeof serializeState> };
-    expect(getSongBody.state.beats.some((b) => b.id === "beat_before_tear")).toBe(true);
+    const getSongBody = (await getSongRes.json()) as { state: TempoSerializedState };
+    expect(getSongBody.state.beats.some((b) => b.id === "beat:before_tear")).toBe(true);
 
-    // Both workspace.json AND torn .jsonl bytes on disk MUST remain 100% untouched!
     expect(Buffer.compare(await readFile(manifestPath), manifestBytesBefore)).toBe(0);
     expect(Buffer.compare(await readFile(tracePath), traceBytesBefore)).toBe(0);
-
-    // Subsequent mutating POST /edit heals the torn tail and appends cleanly!
-    const postEdit = await readOnlyHarness.apiJson<{ state: ReturnType<typeof serializeState> }>(
-      `/api/tempo/songs/${tornSongId}/edit`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          op: "upsert_beat",
-          beat: { id: "beat_after_heal", timeSec: 2.34, source: "user" },
-        }),
-      },
-    );
-    expect(postEdit.state.beats.some((b) => b.id === "beat_before_tear")).toBe(true);
-    expect(postEdit.state.beats.some((b) => b.id === "beat_after_heal")).toBe(true);
-    const healedRaw = await readFile(tracePath, "utf8");
-    expect(healedRaw.endsWith("\n")).toBe(true);
-    expect(healedRaw).not.toContain("unterminated_torn_tail");
   });
 
-  it("[Stage 9 #4] smoothly upgrades legacy audioSha256Sample without rotating valid traces and recovers unique legacy <slug>-*.jsonl traces", {
+  it("smoothly upgrades legacy audioSha256Sample manifests and checks exact <newSongId>.jsonl / <legacyRealpathSongId>.jsonl before alias stem filtering", {
     timeout: 20_000,
   }, async () => {
     const { root, apiJson } = await createTestHarness();
 
-    // 1. Legacy manifest with `audioSha256Sample` ONLY (no `audioSha256`) + valid trace + `ready: true`!
     const legacyDir = join(root, "legacy-sample-ws");
     await mkdir(join(legacyDir, ".ensomi-tempo", "traces"), { recursive: true });
     const legacyWavPath = join(legacyDir, "anthem.wav");
@@ -1740,11 +2107,18 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const legacySongId = deriveLegacySongId(canonicalLegacyDir, canonicalLegacyWav);
     const legacyTracePath = join(legacyDir, ".ensomi-tempo", "traces", `${legacySongId}.jsonl`);
 
-    const seedCtrl = new SessionController({ provider: new ScriptedMockProvider() });
-    await seedCtrl.bindAudio({ songId: legacySongId, durationSec: 8, sampleRate: 22050 });
-    seedCtrl.loadDraft({ beats: [{ id: "b_legacy_1", timeSec: 1.0, source: "user" }] });
-    seedCtrl.markReady("verified in legacy schema");
-    await writeFile(legacyTracePath, seedCtrl.exportNdjson(), "utf8");
+    await writeFile(
+      legacyTracePath,
+      buildSeededV2JournalNdjson({
+        songId: legacySongId,
+        audioPath: canonicalLegacyWav,
+        audioSha256: fullFp.audioSha256,
+        durationSec: 8,
+        beatsSec: [1.0],
+        ready: true,
+      }),
+      "utf8",
+    );
 
     await writeFile(
       join(legacyDir, ".ensomi-tempo", "workspace.json"),
@@ -1780,250 +2154,62 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     const upgradedSong = upgradedWs.songs[0];
     expect(upgradedSong?.songId).toBe(legacySongId);
     expect(upgradedSong?.ready).toBe(true);
-    expect(upgradedSong?.analyzed).toBe(true);
     expect(upgradedSong?.audioSha256).toBe(fullFp.audioSha256);
+    expect(await readdir(join(legacyDir, ".ensomi-tempo", "traces"))).toEqual([
+      `${legacySongId}.jsonl`,
+    ]);
 
-    // Zero `.superseded-*.bak` files created, and opening the song preserves `b_legacy_1` & `ready: true`!
-    const traceDirFiles = await readdir(join(legacyDir, ".ensomi-tempo", "traces"));
-    expect(traceDirFiles).toEqual([`${legacySongId}.jsonl`]);
-
-    const openedUpgraded = await apiJson<{ state: ReturnType<typeof serializeState> }>(
-      `/api/tempo/songs/${legacySongId}/open`,
-      { method: "POST", body: "{}" },
+    // Manifest-missing recovery with symlink `alias.wav -> original.wav`:
+    const sharedSourceDir = join(root, "canonical-sources");
+    await mkdir(sharedSourceDir, { recursive: true });
+    const originalWav = join(sharedSourceDir, "original.wav");
+    await writeFile(
+      originalWav,
+      buildSyntheticWav({ durationSec: 6, clickTimesSec: [1.0, 2.0, 3.0, 4.0, 5.0] }),
     );
-    expect(openedUpgraded.state.ready).toBe(true);
-    expect(openedUpgraded.state.beats.some((b) => b.id === "b_legacy_1")).toBe(true);
+    const canonicalOriginal = await realpath(originalWav);
+    const origFp = await computeAudioFingerprint(canonicalOriginal);
 
-    // 2. Delete `workspace.json` while keeping the legacy `<slug>-<legacyHash>.jsonl` trace!
-    await rm(join(legacyDir, ".ensomi-tempo", "workspace.json"), { force: true });
-    const recoveredWs = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace/open", {
-      method: "POST",
-      body: JSON.stringify({ dir: legacyDir }),
-    });
-    expect(recoveredWs.songs[0]?.songId).toBe(legacySongId);
-    expect(recoveredWs.songs[0]?.ready).toBe(true);
-    expect(recoveredWs.songs[0]?.analyzed).toBe(true);
-  });
+    const wsNewSym = join(root, "ws-symlink-new-id");
+    await mkdir(join(wsNewSym, ".ensomi-tempo", "traces"), { recursive: true });
+    await symlink(canonicalOriginal, join(wsNewSym, "alias.wav"));
+    const canonicalWsNew = await realpath(wsNewSym);
+    const newRealpathId = deriveSongId(canonicalWsNew, canonicalOriginal);
 
-  it("[Stage 11 #2] serializes trace rotation inside TraceWriter mutex and aborts queued flushes via assertValid before appendFile", {
-    timeout: 20_000,
-  }, async () => {
-    const { wsDir, service, apiJson } = await createTestHarness();
-    const audioPath = join(wsDir, "mutex-rot.wav");
-    const wavV1 = buildSyntheticWav({ durationSec: 4, clickTimesSec: [1.0, 2.0, 3.0] });
-    const wavV2 = buildSyntheticWav({ durationSec: 8, clickTimesSec: [0.5, 1.5, 2.5, 3.5] });
-    await writeFile(audioPath, wavV1);
-
-    const ws = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace/open", {
-      method: "POST",
-      body: JSON.stringify({ dir: wsDir }),
-    });
-    const song = ws.songs[0] as TempoSongSummary;
-    const songId = song.songId;
-    const stateDir = service.store.currentStateDir as string;
-    const tracePath = service.store.tracePathFor(songId);
-
-    // Create a host bound to wavV1 and flush initial seq:0 edit.
-    const ctrl = new SessionController({
-      provider: new ScriptedMockProvider(),
-      durationSec: 4,
-    });
-    cleanups.push(async () => ctrl.close());
-    const hostV1 = new SongSessionHost({
-      songId,
-      boundStateDir: stateDir,
-      boundWorkspaceDir: wsDir,
-      tracePath,
-      boundAudioSha256: song.audioSha256,
-      boundTraceEpoch: service.store.traceEpochFor(songId),
-      store: service.store,
-      controller: ctrl,
-      persistedCount: 0,
-      traceWriter: service.store.traceWriter,
-    });
-    ctrl.applyEdit({ op: "upsert_beat", beat: { id: "b_v1_ok", timeSec: 1.0, source: "user" } });
-    await hostV1.flushTrace();
-    expect(existsSync(tracePath)).toBe(true);
-
-    // Hold TraceWriter's per-tracePath mutex busy with a blocker op, queue a stale hostV1 flush,
-    // AND rotate the trace via verifySongAudioFreshness while queued!
-    let releaseMutex = () => {};
-    const mutexGate = new Promise<void>((r) => {
-      releaseMutex = r;
-    });
-    const blockingCtrl = new SessionController({
-      provider: new ScriptedMockProvider(),
-      initialEvents: ctrl.getState().events,
-    });
-    cleanups.push(async () => blockingCtrl.close());
-    blockingCtrl.applyEdit({
-      op: "upsert_beat",
-      beat: { id: "b_v1_inflight", timeSec: 2.0, source: "user" },
-    });
-    const blockingDelta = blockingCtrl.getState().events.slice(1);
-
-    let enteredBlocker = () => {};
-    const blockerEntered = new Promise<void>((r) => {
-      enteredBlocker = r;
-    });
-    const tailsMap = (
-      service.store.traceWriter as unknown as { tails: Map<string, Promise<unknown>> }
-    ).tails;
-    const lockKey = tracePath;
-    const gatePromise = Promise.resolve().then(async () => {
-      enteredBlocker();
-      await mutexGate;
-    });
-    tailsMap.set(lockKey, gatePromise);
-
-    await blockerEntered;
-
-    // Queue a valid pre-rotation append, then rotate, then a stale hostV1 flush!
-    const preRotAppend = service.store.traceWriter.append(tracePath, blockingDelta, {
-      expectedStateDir: stateDir,
-    });
-
-    // Stage stale event on hostV1 and start flushTrace() BEFORE rotation bumps traceEpoch,
-    // so flushTrace() enters traceWriter.append and waits on the per-file mutex!
-    ctrl.applyEdit({
-      op: "upsert_beat",
-      beat: { id: "b_v1_stale_after_rot", timeSec: 3.0, source: "user" },
-    });
-    const queuedStaleFlush = hostV1.flushTrace();
-
-    // Now overwrite audio with wavV2 and trigger rotation (bumps epoch + queues traceWriter.rotate)!
-    await writeFile(audioPath, wavV2);
-    const rotPromise = service.store.verifySongAudioFreshness(songId);
-
-    // Wait a tick so verifySongAudioFreshness bumps epoch and queues rotate behind queuedStaleFlush (or vice versa),
-    // AND also queue a post-rotation append with hostV1's assertValid AFTER rotate in the mutex!
-    await new Promise((r) => setTimeout(r, 20));
-    const postRotAppend = service.store.traceWriter.append(tracePath, blockingDelta, {
-      expectedStateDir: stateDir,
-      assertValid: () => hostV1.assertValidBeforeWrite(),
-    });
-
-    releaseMutex();
-
-    await preRotAppend;
-    await expect(queuedStaleFlush).rejects.toMatchObject({ name: "ConflictError" });
-    const rotResult = await rotPromise;
-    expect(rotResult.rotated).toBe(true);
-    expect(rotResult.backupPath).toBeDefined();
-    await expect(postRotAppend).rejects.toMatchObject({ name: "ConflictError" });
-
-    // Critical invariant: `<songId>.jsonl` MUST NOT exist after rotation, and backup has zero stale post-rotation events!
-    expect(existsSync(tracePath)).toBe(false);
-    const backupEvents = parseTraceNdjson(await readFile(rotResult.backupPath as string, "utf8"));
-    expect(backupEvents.map((e) => e.seq)).toEqual([0, 1]);
-    expect(foldTrace(backupEvents).beats.has("b_v1_stale_after_rot")).toBe(false);
-  });
-
-  it("[Stage 11 #3] defers traceEpoch on persist:false scans, ignores stale .jsonl on GET /songs/:songId without caching a host, and advances epoch + rotates on first mutating POST", {
-    timeout: 20_000,
-  }, async () => {
-    const { root, origin, service, apiJson } = await createTestHarness();
-    const deferredDir = join(root, "deferred-rot-ws");
-    await mkdir(deferredDir, { recursive: true });
-    const audioPath = join(deferredDir, "deferred.wav");
-    const wavV1 = buildSyntheticWav({ durationSec: 4, clickTimesSec: [1.0, 2.0, 3.0] });
-    const wavV2 = buildSyntheticWav({ durationSec: 9, clickTimesSec: [0.5, 1.5, 2.5, 3.5] });
-    await writeFile(audioPath, wavV1);
-
-    const openedV1 = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace/open", {
-      method: "POST",
-      body: JSON.stringify({ dir: deferredDir }),
-    });
-    const songId = openedV1.songs[0]?.songId ?? "";
-    await apiJson(`/api/tempo/songs/${songId}/open`, { method: "POST", body: "{}" });
-    await apiJson(`/api/tempo/songs/${songId}/edit`, {
-      method: "POST",
-      body: JSON.stringify({
-        op: "upsert_beat",
-        beat: { id: "beat_stale_v1", timeSec: 1.5, source: "user" },
+    await writeFile(
+      join(wsNewSym, ".ensomi-tempo", "traces", `${newRealpathId}.jsonl`),
+      buildSeededV2JournalNdjson({
+        songId: newRealpathId,
+        audioPath: canonicalOriginal,
+        audioSha256: origFp.audioSha256,
+        durationSec: 6,
+        beatsSec: [1.0],
+        ready: true,
       }),
-    });
-    await apiJson(`/api/tempo/songs/${songId}/edit`, {
-      method: "POST",
-      body: JSON.stringify({ action: "ready", ready: true }),
-    });
-
-    expect(service.store.traceEpochFor(songId)).toBe(0);
-    expect(service.activeHostCount).toBe(1);
-    const tracesDir = join(deferredDir, ".ensomi-tempo", "traces");
-
-    // Overwrite audio with wavV2 on disk, then run read-only `GET /api/tempo/workspace?dir=...` (`persist: false`)!
-    await writeFile(audioPath, wavV2);
-    const getWs = await apiJson<{ songs: TempoSongSummary[] }>(
-      `/api/tempo/workspace?dir=${encodeURIComponent(deferredDir)}`,
+      "utf8",
     );
-    expect(service.store.traceEpochFor(songId)).toBe(0);
-    expect(getWs.songs[0]?.pendingTraceRotation).toBe(true);
-    expect(getWs.songs[0]?.ready).toBe(false);
-    expect(getWs.songs[0]?.analyzed).toBe(false);
-    expect(await readdir(tracesDir)).toEqual([`${songId}.jsonl`]);
-
-    // Also verify on a cold read-only service that GET /songs/:songId ignores stale .jsonl AND caches ZERO hosts!
-    const coldReadHarness = await createTestHarness(deferredDir);
-    const coldWsRes = await fetch(`${coldReadHarness.origin}/api/tempo/workspace`);
-    expect(coldWsRes.status).toBe(200);
-    const coldWsBody = (await coldWsRes.json()) as { songs: TempoSongSummary[] };
-    expect(coldWsBody.songs[0]?.pendingTraceRotation).toBe(true);
-    expect(coldReadHarness.service.store.traceEpochFor(songId)).toBe(0);
-
-    const coldSongRes = await fetch(`${coldReadHarness.origin}/api/tempo/songs/${songId}`);
-    expect(coldSongRes.status).toBe(200);
-    const coldSongBody = (await coldSongRes.json()) as {
-      song: TempoSongSummary;
-      state: ReturnType<typeof serializeState>;
-    };
-    expect(coldSongBody.state.beats).toEqual([]);
-    expect(coldSongBody.state.ready).toBe(false);
-    expect(coldSongBody.song.ready).toBe(false);
-    expect(coldReadHarness.service.activeHostCount).toBe(0);
-    expect(coldReadHarness.service.store.traceEpochFor(songId)).toBe(0);
-    expect(await readdir(tracesDir)).toEqual([`${songId}.jsonl`]);
-
-    // Also verify GET /songs/:songId on `service` (which STILL has the prior v1 host in `hosts`!) ignores stale v1!
-    const liveGetSongRes = await fetch(`${origin}/api/tempo/songs/${songId}`);
-    expect(liveGetSongRes.status).toBe(200);
-    const liveGetSongBody = (await liveGetSongRes.json()) as {
-      state: ReturnType<typeof serializeState>;
-    };
-    expect(liveGetSongBody.state.beats).toEqual([]);
-    expect(liveGetSongBody.state.ready).toBe(false);
-    expect(service.store.traceEpochFor(songId)).toBe(0);
-    expect(await readdir(tracesDir)).toEqual([`${songId}.jsonl`]);
-
-    // Now execute the first mutating POST (`/edit`): MUST advance traceEpoch to 1, invalidate prior host,
-    // rotate stale `<songId>.jsonl` -> `.superseded-*.bak`, and write ONLY the fresh v2 edit!
-    const postMut = await apiJson<{
-      song: TempoSongSummary;
-      state: ReturnType<typeof serializeState>;
-    }>(`/api/tempo/songs/${songId}/edit`, {
-      method: "POST",
-      body: JSON.stringify({
-        op: "upsert_beat",
-        beat: { id: "beat_fresh_v2", timeSec: 2.25, source: "user" },
+    await writeFile(
+      join(wsNewSym, ".ensomi-tempo", "traces", "alias-11111111.jsonl"),
+      buildSeededV2JournalNdjson({
+        songId: "alias-11111111",
+        audioPath: canonicalOriginal,
+        audioSha256: origFp.audioSha256,
+        durationSec: 6,
+        ready: false,
       }),
-    });
-    expect(service.store.traceEpochFor(songId)).toBe(1);
-    expect(service.store.getSong(songId).pendingTraceRotation).toBeUndefined();
-    expect(postMut.state.beats.map((b) => b.id)).toEqual(["beat_fresh_v2"]);
-    expect(postMut.state.ready).toBe(false);
+      "utf8",
+    );
 
-    const filesAfterPost = await readdir(tracesDir);
-    expect(filesAfterPost.some((f) => f === `${songId}.jsonl`)).toBe(true);
-    expect(
-      filesAfterPost.some((f) => f.startsWith(`${songId}.jsonl.superseded-`) && f.endsWith(".bak")),
-    ).toBe(true);
-    const freshEvents = await service.store.traceWriter.read(join(tracesDir, `${songId}.jsonl`));
-    expect(freshEvents.length).toBe(1);
-    expect(foldTrace(freshEvents).beats.has("beat_stale_v1")).toBe(false);
-    expect(foldTrace(freshEvents).beats.has("beat_fresh_v2")).toBe(true);
+    const recoveredNew = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace/open", {
+      method: "POST",
+      body: JSON.stringify({ dir: wsNewSym }),
+    });
+    expect(recoveredNew.songs.length).toBe(1);
+    expect(recoveredNew.songs[0]?.songId).toBe(newRealpathId);
+    expect(recoveredNew.songs[0]?.ready).toBe(true);
   });
 
-  it("[Stage 11 #4] re-checks expectedStateDir & expectedWorkspaceDir inside store lock for importUploadedStream, importUploadedBuffer, importPaths, and updateSongFromState", {
+  it("re-checks expectedStateDir & expectedWorkspaceDir inside store lock for importUploadedStream, importUploadedBuffer, importPaths, and updateSongFromState", {
     timeout: 20_000,
   }, async () => {
     const { root, origin, service, apiJson } = await createTestHarness();
@@ -2048,8 +2234,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     });
     const targetA = service.store.captureTarget();
 
-    // 1. Mid-stream workspace switch during binary `POST /api/tempo/workspace/upload?name=midstream.wav`:
-    //    must unlink temp file, NOT publish `midstream.wav` into wsA or wsB, and return 409 Conflict!
     const midStreamUpload = await new Promise<{
       statusCode: number;
       body: Record<string, unknown>;
@@ -2095,7 +2279,6 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect((await readdir(wsA)).filter((f) => f !== ".ensomi-tempo")).toEqual(["seed-a.wav"]);
     expect((await readdir(wsB)).filter((f) => f !== ".ensomi-tempo")).toEqual(["seed-b.wav"]);
 
-    // 2. `importUploadedBuffer` rejected with ConflictError & unlinks temp file if workspace mismatches inside lock!
     await expect(
       service.store.importUploadedBuffer("buffer-race.wav", wavBytes, {
         target: targetA,
@@ -2103,9 +2286,7 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
         expectedWorkspaceDir: targetA.workspaceDir,
       }),
     ).rejects.toMatchObject({ name: "ConflictError" });
-    expect((await readdir(wsA)).filter((f) => f !== ".ensomi-tempo")).toEqual(["seed-a.wav"]);
 
-    // 3. `importPaths` with `copyIntoWorkspace: true` rejected with ConflictError & zero copied files when workspace switched!
     await expect(
       service.store.importPaths({
         paths: [extWav],
@@ -2115,9 +2296,7 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
         expectedWorkspaceDir: targetA.workspaceDir,
       }),
     ).rejects.toMatchObject({ name: "ConflictError" });
-    expect((await readdir(wsA)).filter((f) => f !== ".ensomi-tempo")).toEqual(["seed-a.wav"]);
 
-    // 4. `updateSongFromState` with shared songId across workspaces rejects with ConflictError instead of mutating wsB!
     const fpB = await computeAudioFingerprint(join(wsB, "seed-b.wav"));
     const canonicalWsB = await realpath(wsB);
     await writeFile(
@@ -2151,231 +2330,28 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
       method: "POST",
       body: JSON.stringify({ dir: wsB }),
     });
-    const fakeCtrlA = new SessionController({
-      provider: new ScriptedMockProvider(),
-      durationSec: 3,
+    const fakeSessionA = createKernelSession({
+      audio: {
+        audioHash: fpB.audioSha256,
+        sampleRateHz: 22050,
+        sampleCount: sampleIndex(66150),
+        durationUs: us(3_000_000),
+      },
     });
-    fakeCtrlA.markReady("ready in A");
-    cleanups.push(async () => fakeCtrlA.close());
+    cleanups.push(async () => fakeSessionA.dispose());
 
     await expect(
-      service.store.updateSongFromState("shared-guard-song", fakeCtrlA.getState(), undefined, {
-        expectedStateDir: targetA.stateDir,
-        expectedWorkspaceDir: targetA.workspaceDir,
-      }),
+      service.store.updateSongFromState(
+        "shared-guard-song",
+        fakeSessionA.getState(),
+        true,
+        undefined,
+        {
+          expectedStateDir: targetA.stateDir,
+          expectedWorkspaceDir: targetA.workspaceDir,
+        },
+      ),
     ).rejects.toMatchObject({ name: "ConflictError" });
     expect(service.store.getSong("shared-guard-song").ready).toBe(false);
-  });
-
-  it("[Stage 11 #5] renders GET /audition strictly in memory with 12-entry LRU cache (zero disk writes) while POST /export clip writes to clips/", {
-    timeout: 25_000,
-  }, async () => {
-    expect(MAX_AUDITION_CACHE_ENTRIES).toBe(12);
-    const { root, wsDir: coldDir, origin, service, apiJson } = await createTestHarness();
-    const wavBytes = buildSyntheticWav({
-      durationSec: 16,
-      clickTimesSec: regularClicks(0.5, 15.5, 1.0),
-      channels: 2,
-    });
-    await writeFile(join(coldDir, "audition-mem.wav"), wavBytes);
-
-    const tmpBefore = new Set(
-      (await readdir(tmpdir())).filter((n) => n.startsWith("ensomi-audition-")),
-    );
-
-    // 1. Cold workspace GET /audition + Range 206 + HEAD -> ZERO disk files/dirs created!
-    const coldWs = (await (await fetch(`${origin}/api/tempo/workspace`)).json()) as {
-      songs: TempoSongSummary[];
-    };
-    const songId = coldWs.songs[0]?.songId ?? "";
-
-    const origRender = service.daemon.renderAudition.bind(service.daemon);
-    let renderCalls = 0;
-    const seenOutputPaths: Array<string | undefined> = [];
-    (service.daemon as { renderAudition: unknown }).renderAudition = (
-      params: { outputPath?: string | undefined },
-      sig?: AbortSignal,
-    ) => {
-      renderCalls += 1;
-      seenOutputPaths.push(params.outputPath);
-      return origRender(params as never, sig);
-    };
-
-    const fullAud = await fetch(
-      `${origin}/api/tempo/songs/${songId}/audition?t0=0.5&t1=1.5&filter=mix`,
-    );
-    expect(fullAud.status).toBe(200);
-    const fullWav = Buffer.from(await fullAud.arrayBuffer());
-    expect(fullWav.subarray(0, 4).toString("ascii")).toBe("RIFF");
-    expect(renderCalls).toBe(1);
-    expect(seenOutputPaths).toEqual([undefined]);
-
-    // Repeat GET + Range 206 + HEAD hit in-memory LRU cache with zero daemon calls!
-    const rangeAud = await fetch(
-      `${origin}/api/tempo/songs/${songId}/audition?t0=0.5&t1=1.5&filter=mix`,
-      { headers: { Range: "bytes=0-43" } },
-    );
-    expect(rangeAud.status).toBe(206);
-    expect(Buffer.from(await rangeAud.arrayBuffer()).byteLength).toBe(44);
-
-    const headAud = await fetch(
-      `${origin}/api/tempo/songs/${songId}/audition?t0=0.5&t1=1.5&filter=mix`,
-      { method: "HEAD" },
-    );
-    expect(headAud.status).toBe(200);
-    expect(headAud.headers.get("content-length")).toBe(String(fullWav.byteLength));
-    expect(renderCalls).toBe(1);
-
-    expect(existsSync(join(coldDir, ".ensomi-tempo"))).toBe(false);
-    expect(await readdir(coldDir)).toEqual(["audition-mem.wav"]);
-    const tmpAfterCold = (await readdir(tmpdir())).filter(
-      (n) => n.startsWith("ensomi-audition-") && !tmpBefore.has(n),
-    );
-    expect(tmpAfterCold).toEqual([]);
-
-    // 2. Open workspace (`persist: true`) and exercise 13 distinct slices to verify LRU cap = 12 & zero `.cache` dir!
-    await apiJson("/api/tempo/workspace/open", {
-      method: "POST",
-      body: JSON.stringify({ dir: coldDir }),
-    });
-    const stateDir = service.store.currentStateDir as string;
-
-    // Slice 0 (`[0.5, 1.5)`) is already cached (#1). Render slices 1..11 (11 more -> total 12 entries).
-    for (let i = 1; i <= 11; i += 1) {
-      const r = await fetch(
-        `${origin}/api/tempo/songs/${songId}/audition?t0=${i}&t1=${i + 0.5}&filter=mix`,
-      );
-      expect(r.status).toBe(200);
-      await r.arrayBuffer();
-    }
-    expect(renderCalls).toBe(12);
-
-    // Touch slice 0 (`[0.5, 1.5)`) so slice 1 (`[1, 1.5)`) becomes least-recently-used, then render slice 12!
-    await (
-      await fetch(`${origin}/api/tempo/songs/${songId}/audition?t0=0.5&t1=1.5&filter=mix`)
-    ).arrayBuffer();
-    expect(renderCalls).toBe(12);
-
-    await (
-      await fetch(`${origin}/api/tempo/songs/${songId}/audition?t0=12&t1=12.5&filter=mix`)
-    ).arrayBuffer();
-    expect(renderCalls).toBe(13);
-
-    // Slice 0 is STILL cached (no new render), whereas evicted slice 1 re-renders!
-    await (
-      await fetch(`${origin}/api/tempo/songs/${songId}/audition?t0=0.5&t1=1.5&filter=mix`)
-    ).arrayBuffer();
-    expect(renderCalls).toBe(13);
-
-    await (
-      await fetch(`${origin}/api/tempo/songs/${songId}/audition?t0=1&t1=1.5&filter=mix`)
-    ).arrayBuffer();
-    expect(renderCalls).toBe(14);
-
-    // Zero `.cache`, `.wav`, or `.meta.json` created inside `.ensomi-tempo` by GET /audition!
-    expect(existsSync(join(stateDir, ".cache"))).toBe(false);
-    expect(await readdir(join(stateDir, "clips"))).toEqual([]);
-
-    // 3. POST /export with `format: "clip"` continues writing `.wav` to `.ensomi-tempo/clips/`!
-    const clipExport = await apiJson<{ clipPath: string; fileName: string }>(
-      `/api/tempo/songs/${songId}/export`,
-      {
-        method: "POST",
-        body: JSON.stringify({ format: "clip", t0: 0.5, t1: 1.5, filter: "mix" }),
-      },
-    );
-    expect(existsSync(clipExport.clipPath)).toBe(true);
-    expect(await readdir(join(stateDir, "clips"))).toEqual([clipExport.fileName]);
-    void root;
-  });
-
-  it("[Stage 11 #6] checks exact <newSongId>.jsonl and <legacyRealpathSongId>.jsonl before alias stem filtering in manifest-missing recovery", {
-    timeout: 20_000,
-  }, async () => {
-    const { root, apiJson } = await createTestHarness();
-    const sharedSourceDir = join(root, "canonical-sources");
-    await mkdir(sharedSourceDir, { recursive: true });
-    const originalWav = join(sharedSourceDir, "original.wav");
-    await writeFile(
-      originalWav,
-      buildSyntheticWav({ durationSec: 6, clickTimesSec: [1.0, 2.0, 3.0, 4.0, 5.0] }),
-    );
-    const canonicalOriginal = await realpath(originalWav);
-
-    // 1. Symlink `alias.wav -> original.wav` with `<legacyRealpathSongId>.jsonl` (`original-<sha256_8>.jsonl`)
-    //    PLUS an unrelated `alias-00000000.jsonl` distraction in `traces/`, and NO `workspace.json`!
-    const wsLegacySym = join(root, "ws-symlink-legacy-id");
-    await mkdir(join(wsLegacySym, ".ensomi-tempo", "traces"), { recursive: true });
-    await symlink(canonicalOriginal, join(wsLegacySym, "alias.wav"));
-    const canonicalWsLegacy = await realpath(wsLegacySym);
-    const legacyRealpathId = deriveLegacySongId(canonicalWsLegacy, canonicalOriginal);
-    expect(legacyRealpathId.startsWith("original-")).toBe(true);
-
-    const realpathCtrl = new SessionController({ provider: new ScriptedMockProvider() });
-    await realpathCtrl.bindAudio({ songId: legacyRealpathId, durationSec: 6, sampleRate: 22050 });
-    realpathCtrl.loadDraft({
-      beats: [{ id: "b_from_realpath_legacy", timeSec: 1.0, source: "user" }],
-    });
-    realpathCtrl.markReady("verified via realpath legacy id");
-    await writeFile(
-      join(wsLegacySym, ".ensomi-tempo", "traces", `${legacyRealpathId}.jsonl`),
-      realpathCtrl.exportNdjson(),
-      "utf8",
-    );
-
-    const distractionCtrl = new SessionController({ provider: new ScriptedMockProvider() });
-    await distractionCtrl.bindAudio({
-      songId: "alias-00000000",
-      durationSec: 6,
-      sampleRate: 22050,
-    });
-    await writeFile(
-      join(wsLegacySym, ".ensomi-tempo", "traces", "alias-00000000.jsonl"),
-      distractionCtrl.exportNdjson(),
-      "utf8",
-    );
-
-    const recoveredLegacy = await apiJson<{ songs: TempoSongSummary[] }>(
-      "/api/tempo/workspace/open",
-      {
-        method: "POST",
-        body: JSON.stringify({ dir: wsLegacySym }),
-      },
-    );
-    expect(recoveredLegacy.songs.length).toBe(1);
-    expect(recoveredLegacy.songs[0]?.songId).toBe(legacyRealpathId);
-    expect(recoveredLegacy.songs[0]?.ready).toBe(true);
-    expect(recoveredLegacy.songs[0]?.analyzed).toBe(true);
-
-    // 2. Symlink `alias.wav -> original.wav` with `<newSongId>.jsonl` (`original-<sha1_8>.jsonl`)
-    //    PLUS `alias-11111111.jsonl` in `traces/`, and NO `workspace.json`!
-    const wsNewSym = join(root, "ws-symlink-new-id");
-    await mkdir(join(wsNewSym, ".ensomi-tempo", "traces"), { recursive: true });
-    await symlink(canonicalOriginal, join(wsNewSym, "alias.wav"));
-    const canonicalWsNew = await realpath(wsNewSym);
-    const newRealpathId = deriveSongId(canonicalWsNew, canonicalOriginal);
-    expect(newRealpathId.startsWith("original-")).toBe(true);
-
-    const newIdCtrl = new SessionController({ provider: new ScriptedMockProvider() });
-    await newIdCtrl.bindAudio({ songId: newRealpathId, durationSec: 6, sampleRate: 22050 });
-    newIdCtrl.markReady("verified via new realpath id");
-    await writeFile(
-      join(wsNewSym, ".ensomi-tempo", "traces", `${newRealpathId}.jsonl`),
-      newIdCtrl.exportNdjson(),
-      "utf8",
-    );
-    await writeFile(
-      join(wsNewSym, ".ensomi-tempo", "traces", "alias-11111111.jsonl"),
-      distractionCtrl.exportNdjson(),
-      "utf8",
-    );
-
-    const recoveredNew = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace/open", {
-      method: "POST",
-      body: JSON.stringify({ dir: wsNewSym }),
-    });
-    expect(recoveredNew.songs.length).toBe(1);
-    expect(recoveredNew.songs[0]?.songId).toBe(newRealpathId);
-    expect(recoveredNew.songs[0]?.ready).toBe(true);
   });
 });

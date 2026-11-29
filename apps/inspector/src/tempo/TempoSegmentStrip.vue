@@ -1,16 +1,24 @@
 <script setup lang="ts">
-import type { Range, Segment, Span } from "ensomi";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { type TimeView, xToMs } from "../stage-audio/time-view";
+import type {
+  InboxSpan,
+  TempoBoundaryView,
+  TempoSegmentView,
+  TempoSpanView,
+  TimeSpan,
+} from "./client";
 import { formatSecSpan, SEGMENT_REGIME_LABELS } from "./state";
 
 const props = defineProps<{
   durationSec: number;
-  segments: readonly Segment[];
-  spans: readonly Span[];
-  inboxSpans: readonly Span[];
+  segments: readonly TempoSegmentView[];
+  boundaries?: readonly TempoBoundaryView[];
+  spans: readonly TempoSpanView[];
+  inboxSpans: readonly InboxSpan[];
   selectedSegmentId: string | null;
-  activeRange: Range | null;
+  selectedBoundaryId?: string | null;
+  activeRange: TimeSpan | null;
   view: TimeView;
   stageWidthPx: number;
   playheadMs: number;
@@ -18,6 +26,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   "select-segment": [segmentId: string, jumpToStart: boolean];
+  "select-boundary": [boundaryId: string];
   "toggle-segment-keep": [segmentId: string, kept: boolean];
   "move-boundary": [leftSegmentId: string, rightSegmentId: string, timeSec: number];
   "update:view": [view: TimeView];
@@ -31,10 +40,13 @@ const stripWidth = ref(1);
 const hoveredSegmentId = ref<string | null>(null);
 const draggingBoundary = ref<{
   index: number;
+  boundaryId: string | null;
   leftId: string;
   rightId: string;
   minSec: number;
   maxSec: number;
+  startClientX: number;
+  moved: boolean;
   previewSec: number;
 } | null>(null);
 const draggingLens = ref<{
@@ -69,7 +81,7 @@ const renderedSegments = computed(() => {
   return props.segments.map((seg, idx) => {
     let t0 = seg.t0;
     let t1 = seg.t1;
-    if (drag) {
+    if (drag?.moved) {
       if (idx === drag.index - 1) t1 = drag.previewSec;
       else if (idx === drag.index) t0 = drag.previewSec;
     }
@@ -91,8 +103,9 @@ const renderedSegments = computed(() => {
 
 interface BoundaryHandle {
   index: number;
-  leftSeg: Segment;
-  rightSeg: Segment;
+  boundaryId: string | null;
+  leftSeg: TempoSegmentView;
+  rightSeg: TempoSegmentView;
   leftPct: number;
   timeSec: number;
   minSec: number;
@@ -101,14 +114,22 @@ interface BoundaryHandle {
 
 const boundaryHandles = computed<BoundaryHandle[]>(() => {
   const items: BoundaryHandle[] = [];
+  const bnds = props.boundaries ?? [];
   for (let i = 1; i < props.segments.length; i += 1) {
     const leftSeg = props.segments[i - 1];
     const rightSeg = props.segments[i];
     if (!leftSeg || !rightSeg) continue;
+    const matchedBoundary =
+      bnds.find((b) => b.leftSegmentId === leftSeg.id && b.rightSegmentId === rightSeg.id) ??
+      bnds.find((b) => Math.abs(b.timeSec - rightSeg.t0) <= 1e-4) ??
+      bnds[i - 1];
     const timeSec =
-      draggingBoundary.value?.index === i ? draggingBoundary.value.previewSec : rightSeg.t0;
+      draggingBoundary.value?.index === i && draggingBoundary.value.moved
+        ? draggingBoundary.value.previewSec
+        : rightSeg.t0;
     items.push({
       index: i,
+      boundaryId: matchedBoundary?.id ?? null,
       leftSeg,
       rightSeg,
       timeSec,
@@ -173,7 +194,7 @@ function clientXToSec(clientX: number): number {
   return ratio * safeDurationSec.value;
 }
 
-function onSegmentClick(seg: Segment, event: MouseEvent) {
+function onSegmentClick(seg: TempoSegmentView, event: MouseEvent) {
   if (event.altKey || event.button === 1) {
     event.preventDefault();
     emit("locate", clientXToSec(event.clientX) * 1000);
@@ -182,14 +203,14 @@ function onSegmentClick(seg: Segment, event: MouseEvent) {
   emit("select-segment", seg.id, event.detail >= 2);
 }
 
-function onSegmentKeydown(seg: Segment, event: KeyboardEvent) {
+function onSegmentKeydown(seg: TempoSegmentView, event: KeyboardEvent) {
   if (event.key === "Enter" || event.key === " ") {
     event.preventDefault();
     emit("select-segment", seg.id, false);
   }
 }
 
-function onKeepChipClick(seg: Segment, event: MouseEvent) {
+function onKeepChipClick(seg: TempoSegmentView, event: MouseEvent) {
   event.stopPropagation();
   emit("select-segment", seg.id, false);
   emit("toggle-segment-keep", seg.id, !seg.kept);
@@ -201,12 +222,18 @@ function onBoundaryPointerDown(handle: BoundaryHandle, event: PointerEvent) {
   event.preventDefault();
   const target = event.currentTarget as HTMLElement | null;
   target?.setPointerCapture?.(event.pointerId);
+  if (handle.boundaryId) {
+    emit("select-boundary", handle.boundaryId);
+  }
   draggingBoundary.value = {
     index: handle.index,
+    boundaryId: handle.boundaryId,
     leftId: handle.leftSeg.id,
     rightId: handle.rightSeg.id,
     minSec: handle.minSec,
     maxSec: handle.maxSec,
+    startClientX: event.clientX,
+    moved: false,
     previewSec: handle.timeSec,
   };
 }
@@ -214,6 +241,10 @@ function onBoundaryPointerDown(handle: BoundaryHandle, event: PointerEvent) {
 function onBoundaryPointerMove(event: PointerEvent) {
   const drag = draggingBoundary.value;
   if (!drag) return;
+  if (!drag.moved && Math.abs(event.clientX - drag.startClientX) < 2) {
+    return;
+  }
+  drag.moved = true;
   const rawSec = clientXToSec(event.clientX);
   drag.previewSec = Math.min(drag.maxSec, Math.max(drag.minSec, rawSec));
 }
@@ -222,10 +253,20 @@ function onBoundaryPointerUp() {
   const drag = draggingBoundary.value;
   if (!drag) return;
   draggingBoundary.value = null;
-  emit("move-boundary", drag.leftId, drag.rightId, Number(drag.previewSec.toFixed(6)));
+  if (drag.moved) {
+    emit("move-boundary", drag.leftId, drag.rightId, Number(drag.previewSec.toFixed(6)));
+  } else if (drag.boundaryId) {
+    emit("select-boundary", drag.boundaryId);
+  }
 }
 
 function onBoundaryKeydown(handle: BoundaryHandle, event: KeyboardEvent) {
+  if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    event.stopPropagation();
+    if (handle.boundaryId) emit("select-boundary", handle.boundaryId);
+    return;
+  }
   if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
   event.preventDefault();
   event.stopPropagation();
@@ -362,7 +403,11 @@ function onLensPointerUp(event: PointerEvent) {
       v-for="handle in boundaryHandles"
       :key="`bound-${handle.index}`"
       class="tempo-seg-boundary"
-      :class="{ 'is-dragging': draggingBoundary?.index === handle.index }"
+      :class="{
+        'is-dragging': draggingBoundary?.index === handle.index,
+        'is-selected':
+          handle.boundaryId !== null && handle.boundaryId === selectedBoundaryId,
+      }"
       :style="{ left: `${handle.leftPct}%` }"
       role="separator"
       tabindex="0"
@@ -371,11 +416,12 @@ function onLensPointerUp(event: PointerEvent) {
       :aria-valuemin="Number(handle.minSec.toFixed(2))"
       :aria-valuemax="Number(handle.maxSec.toFixed(2))"
       :aria-valuenow="Number(handle.timeSec.toFixed(2))"
-      title="Drag to move segment boundary"
+      title="Click to select boundary for Snap (S) or drag to move"
       @pointerdown="onBoundaryPointerDown(handle, $event)"
       @pointermove="onBoundaryPointerMove"
       @pointerup="onBoundaryPointerUp"
       @pointercancel="draggingBoundary = null"
+      @click.stop="handle.boundaryId && emit('select-boundary', handle.boundaryId)"
       @keydown="onBoundaryKeydown(handle, $event)"
     ></div>
 
@@ -564,7 +610,8 @@ function onLensPointerUp(event: PointerEvent) {
 }
 
 .tempo-seg-boundary:hover::after,
-.tempo-seg-boundary.is-dragging::after {
+.tempo-seg-boundary.is-dragging::after,
+.tempo-seg-boundary.is-selected::after {
   width: 2px;
   background: var(--signal);
 }

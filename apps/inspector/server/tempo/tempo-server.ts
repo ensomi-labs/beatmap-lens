@@ -59,8 +59,9 @@ export async function startTempoServer(options: StartTempoServerOptions = {}) {
   try {
     if (resolvedDir) {
       const opened = await tempo.service.openWorkspace(resolvedDir, options.stateDir);
-      summary = `${opened.workspaceDir}: ${opened.songs.length} song${opened.songs.length === 1 ? "" : "s"}`;
-      homePath = `/tempo?dir=${encodeURIComponent(opened.workspaceDir)}`;
+      const wsPath = opened.workspaceDir ?? resolvedDir;
+      summary = `${wsPath}: ${opened.songs.length} song${opened.songs.length === 1 ? "" : "s"}`;
+      homePath = `/tempo?dir=${encodeURIComponent(wsPath)}`;
     }
   } catch (error) {
     await tempo.service.close();

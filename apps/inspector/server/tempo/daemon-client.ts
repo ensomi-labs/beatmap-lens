@@ -5,23 +5,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import {
-  type AnalysisDraft,
-  type AudioDescriptor,
-  type PatchOffer,
-  type PreparedEvidence,
-  type ProviderKind,
-  type ProviderManifest,
-  type RecomputeRequest,
-  type RecomputeResult,
-  type SessionState,
-  SNAP_FAMILIES,
-  SNAP_ROLES,
-  type SnapCandidate,
-  type SuggestSnapsRequest,
-  serializeState,
-  type TimingProvider,
-} from "ensomi";
+import type { SegmentRegime, SnapRole, SoundCharacteristics, SoundEndKind } from "ensomi";
+import type { SoundAuditionMode, SoundVersionKind } from "./projections.ts";
 
 export const AUDITION_FILTERS = ["mix", "percussive", "harmonic", "low", "mid", "high"] as const;
 
@@ -87,21 +72,69 @@ export interface DaemonPrepareResponse {
   providerKind: "model" | "rule";
 }
 
+export interface DaemonDraftSegment {
+  id: string;
+  t0: number;
+  t1: number;
+  regime: SegmentRegime;
+  kept: boolean;
+}
+
+export interface DaemonDraftBeat {
+  id: string;
+  timeSec: number;
+  confidence?: number;
+}
+
+export interface DaemonDraftSound {
+  id: string;
+  timeSec: number;
+  strength?: number;
+  family?: string;
+  role?: SnapRole;
+}
+
 export interface DaemonAnalyzeResponse extends DaemonPrepareResponse {
-  segments: NonNullable<AnalysisDraft["segments"]>;
-  beats: NonNullable<AnalysisDraft["beats"]>;
-  sounds: NonNullable<AnalysisDraft["sounds"]>;
+  segments: DaemonDraftSegment[];
+  beats: DaemonDraftBeat[];
+  sounds: DaemonDraftSound[];
   elapsedSec: number;
 }
 
+export interface DaemonLegacySnapCandidate {
+  eventId: string;
+  targetSec: number;
+  deltaMs: number;
+  family: "percussion" | "piano_keys" | "strings_winds" | "vocal" | "bass_synth" | "other";
+  role: SnapRole;
+  sigmaMs?: number;
+  label: string;
+  salience: number;
+}
+
 export interface DaemonSuggestSnapsResponse {
-  candidates: SnapCandidate[];
+  candidates: DaemonLegacySnapCandidate[];
   elapsedMs: number;
+}
+
+export interface DaemonRecomputeOffer {
+  id: string;
+  batchId: string;
+  writeScopes: Array<{ segmentId: string; t0: number; t1: number }>;
+  scopeKind: "local" | "cross_region";
+  optionIndex?: number;
+  optionCount?: number;
+  title: string;
+  advisoryNotes?: string[];
+  ops: {
+    upsertBeats?: Array<{ id: string; timeSec: number; confidence?: number }>;
+    removeBeatIds?: string[];
+  };
 }
 
 export interface DaemonRecomputeResponse {
   batchId?: string;
-  offers: PatchOffer[];
+  offers: DaemonRecomputeOffer[];
   elapsedMs: number;
 }
 
@@ -127,6 +160,85 @@ export interface DaemonRenderAuditionBufferResponse {
   sampleRate: number;
   channels: number;
   elapsedSec: number;
+}
+
+export interface DaemonLandmarkItem {
+  role: SnapRole;
+  atUs: number;
+  confidence: number;
+}
+
+export interface DaemonSuggestLandmarksResponse {
+  landmarks: DaemonLandmarkItem[];
+  elapsedMs: number;
+}
+
+export interface DaemonGuessedSoundItem {
+  candidateId: string;
+  label: string;
+  startUs: number;
+  endUs: number;
+  endKind: SoundEndKind;
+  anchors: Array<{ role: string; atUs: number; confidence: number }>;
+  characteristics?: {
+    pitchHz?: number | null;
+    brightness?: number | null;
+    loudnessDb?: number | null;
+  };
+  canSplitSublayers: boolean;
+}
+
+export interface DaemonGuessedSoundVersion {
+  versionId: string;
+  label: string;
+  kind: SoundVersionKind;
+  confidence: number;
+  auditionCandidateId: string;
+  startUs: number;
+  endUs: number;
+  items: DaemonGuessedSoundItem[];
+}
+
+export interface DaemonGuessSoundsResponse {
+  query: {
+    clickUs: number;
+    windowStartUs: number;
+    windowEndUs: number;
+  };
+  elapsedMs: number;
+  versions: DaemonGuessedSoundVersion[];
+}
+
+export interface DaemonRefitSoundSpanResponse {
+  soundId: string;
+  candidateId: string;
+  auditionCandidateId?: string;
+  label?: string;
+  startUs: number;
+  endUs: number;
+  endKind: SoundEndKind;
+  anchors: Array<{ role: string; atUs: number; confidence: number }>;
+  characteristics?:
+    | SoundCharacteristics
+    | {
+        pitchHz?: number | null;
+        brightness?: number | null;
+        loudnessDb?: number | null;
+      };
+  canSplitSublayers?: boolean;
+  elapsedMs?: number;
+}
+
+export interface DaemonRenderSoundAuditionResponse {
+  wavBase64: string;
+  mode: SoundAuditionMode;
+  candidateId: string;
+  startUs: number;
+  endUs: number;
+  soundStartUs: number;
+  soundEndUs: number;
+  sampleRateHz: number;
+  sampleCount: number;
 }
 
 interface PendingRpc {
@@ -248,7 +360,6 @@ export class TempoDaemonClient {
     };
     this.stdinFailureHandlers.set(child, handleStdinError);
 
-    // Reject pending RPCs and terminate child immediately on broken stdin pipe.
     child.stdin.on("error", handleStdinError);
     child.stdout.on("error", () => {});
     child.stderr.on("error", () => {});
@@ -347,9 +458,7 @@ export class TempoDaemonClient {
               `${JSON.stringify({ method: "cancel", params: { targetId: reqId } })}\n`,
               () => {},
             );
-          } catch {
-            // Ignore broken pipe during shutdown.
-          }
+          } catch {}
         }
         reject(makeAbortError());
       };
@@ -422,6 +531,75 @@ export class TempoDaemonClient {
         windowSec,
         ...(options?.audioSha256 ? { audioSha256: options.audioSha256 } : {}),
       },
+      signal,
+    );
+  }
+
+  suggestLandmarks(
+    audioPath: string,
+    params: { startUs: number; endUs: number; audioHash?: string | undefined },
+    signal?: AbortSignal,
+  ): Promise<DaemonSuggestLandmarksResponse> {
+    return this.request<DaemonSuggestLandmarksResponse>(
+      "suggest_landmarks",
+      {
+        audioPath,
+        startUs: params.startUs,
+        endUs: params.endUs,
+        ...(params.audioHash ? { audioHash: params.audioHash } : {}),
+      },
+      signal,
+    );
+  }
+
+  guessSounds(
+    params: {
+      audioPath: string;
+      clickUs: number;
+      windowStartUs?: number | undefined;
+      windowEndUs?: number | undefined;
+      clampedStartUs?: number | undefined;
+      clampedEndUs?: number | undefined;
+      acceptedSounds?: ReadonlyArray<Record<string, unknown>> | undefined;
+      rejectedCandidateIds?: readonly string[] | undefined;
+      parentCandidateId?: string | undefined;
+      refineMode?: string | undefined;
+      audioHash?: string | undefined;
+    },
+    signal?: AbortSignal,
+  ): Promise<DaemonGuessSoundsResponse> {
+    return this.request<DaemonGuessSoundsResponse>("guess_sounds", { ...params }, signal);
+  }
+
+  refitSoundSpan(
+    params: {
+      audioPath: string;
+      soundId: string;
+      startUs: number;
+      endUs: number;
+      sourceCandidateId?: string | undefined;
+      acceptedSounds?: ReadonlyArray<Record<string, unknown>> | undefined;
+      audioHash?: string | undefined;
+    },
+    signal?: AbortSignal,
+  ): Promise<DaemonRefitSoundSpanResponse> {
+    return this.request<DaemonRefitSoundSpanResponse>("refit_sound_span", { ...params }, signal);
+  }
+
+  renderSoundAudition(
+    params: {
+      audioPath: string;
+      candidateId: string;
+      mode?: SoundAuditionMode | undefined;
+      padBeforeUs?: number | undefined;
+      padAfterUs?: number | undefined;
+      audioHash?: string | undefined;
+    },
+    signal?: AbortSignal,
+  ): Promise<DaemonRenderSoundAuditionResponse> {
+    return this.request<DaemonRenderSoundAuditionResponse>(
+      "render_sound_audition",
+      { ...params },
       signal,
     );
   }
@@ -594,170 +772,5 @@ export class TempoDaemonClient {
     })();
 
     return this.closingPromise;
-  }
-}
-
-export interface TempoTimingProviderOptions {
-  daemon: TempoDaemonClient;
-  resolveAudioPath: (songId: string) => string;
-  resolveAudioSha256?: (songId: string) => string | undefined;
-  initialKind?: ProviderKind;
-}
-
-/**
- * `ensomi` `TimingProvider` backed by the warm `TempoDaemonClient`.
- */
-export class TempoTimingProvider implements TimingProvider {
-  private readonly daemon: TempoDaemonClient;
-  private readonly resolveAudioPath: (songId: string) => string;
-  private readonly resolveAudioSha256: ((songId: string) => string | undefined) | undefined;
-  private kind: ProviderKind;
-
-  constructor(options: TempoTimingProviderOptions) {
-    this.daemon = options.daemon;
-    this.resolveAudioPath = options.resolveAudioPath;
-    this.resolveAudioSha256 = options.resolveAudioSha256;
-    this.kind = options.initialKind ?? "model";
-  }
-
-  manifest(): ProviderManifest {
-    return {
-      id: "ensomi-tempo-daemon",
-      version: "0.2.0",
-      kind: this.kind,
-      capabilities: {
-        draft: true,
-        sounds: true,
-        snapSuggestions: true,
-        constrainedRecompute: true,
-        supportedSnapFamilies: [...SNAP_FAMILIES],
-        supportedSnapRoles: [...SNAP_ROLES],
-        diagnostics: true,
-        alternatives: true,
-        repeatPropagation: true,
-      },
-    };
-  }
-
-  async prepare(audio: AudioDescriptor, signal?: AbortSignal): Promise<PreparedEvidence> {
-    const audioPath = this.resolveAudioPath(audio.songId);
-    const audioSha256 = this.resolveAudioSha256?.(audio.songId);
-    const info = await this.daemon.prepare(
-      audioPath,
-      signal,
-      audioSha256 ? { audioSha256 } : undefined,
-    );
-    this.kind = info.providerKind;
-    return {
-      songId: audio.songId,
-      audioPath: info.audioPath,
-      ...(audioSha256 ? { audioSha256 } : {}),
-      durationSec: info.durationSec,
-      sampleRate: info.sampleRate,
-      channels: info.channels,
-    };
-  }
-
-  async analyze(evidence: PreparedEvidence, signal?: AbortSignal): Promise<AnalysisDraft> {
-    const audioPath = this.extractAudioPath(evidence);
-    const audioSha256 = this.extractAudioSha256(evidence);
-    const result = await this.daemon.analyze(
-      audioPath,
-      audioSha256 ? { audioSha256 } : undefined,
-      signal,
-    );
-    this.kind = result.providerKind;
-    return {
-      segments: result.segments,
-      beats: result.beats,
-      sounds: result.sounds,
-    };
-  }
-
-  async suggestSnaps(
-    evidence: PreparedEvidence,
-    state: SessionState,
-    request: SuggestSnapsRequest,
-    signal?: AbortSignal,
-  ): Promise<SnapCandidate[]> {
-    const audioPath = this.extractAudioPath(evidence);
-    const audioSha256 = this.extractAudioSha256(evidence, state.audio?.songId);
-    const result = await this.daemon.suggestSnaps(
-      audioPath,
-      request.timeSec,
-      request.windowSec,
-      signal,
-      audioSha256 ? { audioSha256 } : undefined,
-    );
-    return result.candidates;
-  }
-
-  async recompute(
-    evidence: PreparedEvidence,
-    state: SessionState,
-    request: RecomputeRequest,
-    signal?: AbortSignal,
-  ): Promise<RecomputeResult> {
-    const audioPath = this.extractAudioPath(evidence);
-    const audioSha256 = this.extractAudioSha256(evidence, state.audio?.songId);
-    const serialized = serializeState(state);
-    const result = await this.daemon.recompute(
-      {
-        audioPath,
-        ...(audioSha256 ? { audioSha256 } : {}),
-        scope: request.scope,
-        reason: request.reason,
-        generation: request.generation,
-        basisSeq: request.basisSeq,
-        providerId: "ensomi-tempo-daemon",
-        providerKind: this.kind,
-        state: {
-          segments: serialized.segments,
-          spans: serialized.spans,
-          beats: serialized.beats,
-          sounds: serialized.sounds,
-          unbeats: serialized.unbeats,
-          entityRevisions: serialized.entityRevisions,
-        },
-        constraints: request.constraints,
-      },
-      signal,
-    );
-    return {
-      ...(result.batchId !== undefined ? { batchId: result.batchId } : {}),
-      offers: result.offers,
-    };
-  }
-
-  private extractAudioPath(evidence: PreparedEvidence): string {
-    if (typeof evidence.audioPath === "string" && evidence.audioPath.length > 0) {
-      return evidence.audioPath;
-    }
-    if (typeof evidence.songId === "string" && evidence.songId.length > 0) {
-      return this.resolveAudioPath(evidence.songId);
-    }
-    throw new Error("Audio path is not bound for this song session.");
-  }
-
-  private extractAudioSha256(
-    evidence: PreparedEvidence,
-    fallbackSongId?: string,
-  ): string | undefined {
-    if (typeof evidence.audioSha256 === "string" && evidence.audioSha256.length > 0) {
-      return evidence.audioSha256;
-    }
-    const songId =
-      typeof evidence.songId === "string" && evidence.songId.length > 0
-        ? evidence.songId
-        : fallbackSongId;
-    if (songId && this.resolveAudioSha256) {
-      try {
-        const sha = this.resolveAudioSha256(songId);
-        return sha && sha.length > 0 ? sha : undefined;
-      } catch {
-        return undefined;
-      }
-    }
-    return undefined;
   }
 }

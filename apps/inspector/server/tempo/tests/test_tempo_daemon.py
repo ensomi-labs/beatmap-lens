@@ -16,6 +16,10 @@ import wave
 
 import numpy as np
 
+_TEMPO_DIR = str(Path(__file__).resolve().parent.parent)
+if _TEMPO_DIR not in sys.path:
+    sys.path.insert(0, _TEMPO_DIR)
+
 import tempo_daemon as daemon
 
 RATE = 44100
@@ -837,6 +841,179 @@ class AstraDaemonHardeningTest(unittest.TestCase):
             cancelled.set()
             with self.assertRaises(daemon.CancelledError):
                 engine.render_span_wav(wav_path, 0.2, 5.2, "percussive", cancel_event=cancelled)
+
+
+class SoundPrototypeFallbackAndSeamTest(unittest.TestCase):
+    def test_zero_scipy_in_sound_fallback(self):
+        import sound_fallback
+
+        self.assertNotIn("scipy", sys.modules)
+        src = Path(sound_fallback.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(src, r"^\s*(import|from)\s+scipy\b")
+
+    def test_guess_peel_split_refit_landmarks_and_phase_coherent_audition(self):
+        import base64
+        import io
+
+        with tempfile.TemporaryDirectory() as folder:
+            wav_path = Path(folder) / "polyphonic_probe.wav"
+            dur_s = 3.0
+            t = np.arange(int(RATE * dur_s)) / RATE
+            # Foreground transient at 1.000s + two chord voices (220 Hz + 554.37 Hz) in [0.95s, 1.55s]
+            harm_env = np.zeros_like(t)
+            h0, h1 = int(0.95 * RATE), int(1.55 * RATE)
+            ramp = int(0.025 * RATE)
+            harm_env[h0:h1] = 1.0
+            harm_env[h0 : h0 + ramp] = np.linspace(0.0, 1.0, ramp)
+            harm_env[h1 - ramp : h1] = np.linspace(1.0, 0.0, ramp)
+            chord = harm_env * (
+                0.24 * np.sin(2.0 * np.pi * 220.0 * t)
+                + 0.20 * np.sin(2.0 * np.pi * 554.37 * t)
+            )
+            sig = chord + 0.55 * click_train([1.000], dur_s, rate=RATE)
+            stereo = np.column_stack([sig, 0.92 * sig])
+            write_wav(wav_path, stereo, rate=RATE)
+
+            server = daemon.DaemonServer(engine=daemon.TempoEngine(backend="dsp"))
+            try:
+                prep = server.dispatch_sync("prepare_sound_track", {"audioPath": str(wav_path)})
+                self.assertEqual(prep["sampleRateHz"], RATE)
+                self.assertEqual(prep["durationUs"], 3_000_000)
+
+                landmarks_res = server.dispatch_sync(
+                    "suggest_landmarks",
+                    {"audioPath": str(wav_path), "startUs": 850_000, "endUs": 1_650_000},
+                )
+                lms = landmarks_res["landmarks"]
+                self.assertGreaterEqual(len(lms), 1)
+                for lm in lms:
+                    self.assertIn(lm["role"], daemon.SNAP_ROLES)
+                    self.assertGreaterEqual(lm["atUs"], 850_000)
+                    self.assertLessEqual(lm["atUs"], 1_650_000)
+
+                guessed = server.dispatch_sync(
+                    "guess_sounds",
+                    {"audioPath": str(wav_path), "clickUs": 1_010_000},
+                )
+                versions = guessed["versions"]
+                self.assertGreaterEqual(len(versions), 4)
+                kinds = {v["kind"] for v in versions}
+                self.assertIn("single", kinds)
+                self.assertIn("chord_split", kinds)
+
+                # Every item must satisfy 0 <= startUs < endUs <= durationUs and anchor bounds, with clean labels
+                for ver in versions:
+                    self.assertIsNone(FORBIDDEN_COPY_RE.search(ver["label"]), ver["label"])
+                    self.assertNotIn("cand_", ver["label"])
+                    for item in ver["items"]:
+                        self.assertIsNone(FORBIDDEN_COPY_RE.search(item["label"]), item["label"])
+                        self.assertNotIn("cand_", item["label"])
+                        self.assertLess(item["startUs"], item["endUs"])
+                        for anc in item["anchors"]:
+                            self.assertGreaterEqual(anc["atUs"], item["startUs"])
+                            self.assertLessEqual(anc["atUs"], item["endUs"])
+
+                # Phase-coherent Solo + Residual == Mix (within int16 rounding <= 2 LSB)
+                cand_id = versions[0]["auditionCandidateId"]
+                solo_res = server.dispatch_sync(
+                    "render_sound_audition",
+                    {"audioPath": str(wav_path), "candidateId": cand_id, "mode": "solo"},
+                )
+                resid_res = server.dispatch_sync(
+                    "render_sound_audition",
+                    {"audioPath": str(wav_path), "candidateId": cand_id, "mode": "residual"},
+                )
+                mix_res = server.dispatch_sync(
+                    "render_sound_audition",
+                    {"audioPath": str(wav_path), "candidateId": cand_id, "mode": "mix"},
+                )
+                self.assertEqual(solo_res["sampleCount"], mix_res["sampleCount"])
+                self.assertEqual(resid_res["sampleCount"], mix_res["sampleCount"])
+
+                def _read_i16(b64_str: str) -> np.ndarray:
+                    raw = base64.b64decode(b64_str)
+                    with wave.open(io.BytesIO(raw), "rb") as wf:
+                        return np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype(np.int32)
+
+                arr_solo = _read_i16(solo_res["wavBase64"])
+                arr_resid = _read_i16(resid_res["wavBase64"])
+                arr_mix = _read_i16(mix_res["wavBase64"])
+                self.assertLessEqual(int(np.max(np.abs((arr_solo + arr_resid) - arr_mix))), 2)
+
+                # Peel residual excludes rejected candidate and elevates residual complement
+                peeled = server.dispatch_sync(
+                    "guess_sounds",
+                    {
+                        "audioPath": str(wav_path),
+                        "clickUs": 1_010_000,
+                        "rejectedCandidateIds": [cand_id],
+                        "refineMode": "peel_residual",
+                    },
+                )
+                self.assertGreaterEqual(len(peeled["versions"]), 3)
+
+                # Split sublayers produces chord_split group with >= 2 voices
+                splittable = next(
+                    it for v in versions for it in v["items"] if it.get("canSplitSublayers")
+                )
+                split_res = server.dispatch_sync(
+                    "guess_sounds",
+                    {
+                        "audioPath": str(wav_path),
+                        "clickUs": 1_050_000,
+                        "parentCandidateId": splittable["candidateId"],
+                        "refineMode": "split_sublayers",
+                    },
+                )
+                self.assertEqual(split_res["versions"][0]["kind"], "chord_split")
+                self.assertGreaterEqual(len(split_res["versions"][0]["items"]), 2)
+
+                # Span-clamped refit updates [startUs, endUs] and keeps anchors inside bounds
+                refit_res = server.dispatch_sync(
+                    "refit_sound_span",
+                    {
+                        "audioPath": str(wav_path),
+                        "soundId": "e10",
+                        "startUs": 980_000,
+                        "endUs": 1_420_000,
+                        "sourceCandidateId": cand_id,
+                    },
+                )
+                self.assertEqual(refit_res["startUs"], 980_000)
+                self.assertEqual(refit_res["endUs"], 1_420_000)
+                self.assertEqual(refit_res["endKind"], "observed")
+                for anc in refit_res["anchors"]:
+                    self.assertGreaterEqual(anc["atUs"], 980_000)
+                    self.assertLessEqual(anc["atUs"], 1_420_000)
+            finally:
+                server.close()
+
+    def test_dynamic_sound_prototype_loader_honors_ensomi_sound_prototype_dir(self):
+        with tempfile.TemporaryDirectory() as proto_root:
+            pkg_dir = Path(proto_root) / "sound_prototype"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "__init__.py").write_text(
+                "class SoundPrototypeEngine:\n"
+                "    is_custom_dropin = True\n"
+                "    def prepare_track(self, audio_path, *, audio_hash=None):\n"
+                "        return {'audioPath': audio_path, 'custom': True}\n",
+                encoding="utf-8",
+            )
+            old_env = os.environ.get("ENSOMI_SOUND_PROTOTYPE_DIR")
+            os.environ["ENSOMI_SOUND_PROTOTYPE_DIR"] = proto_root
+            try:
+                cls = daemon._load_sound_prototype_engine_cls()
+                self.assertTrue(getattr(cls, "is_custom_dropin", False))
+                inst = daemon._instantiate_sound_engine(cls)
+                self.assertTrue(inst.prepare_track("/tmp/x.wav")["custom"])
+            finally:
+                if old_env is None:
+                    os.environ.pop("ENSOMI_SOUND_PROTOTYPE_DIR", None)
+                else:
+                    os.environ["ENSOMI_SOUND_PROTOTYPE_DIR"] = old_env
+                sys.modules.pop("sound_prototype", None)
+                if proto_root in sys.path:
+                    sys.path.remove(proto_root)
 
 
 if __name__ == "__main__":

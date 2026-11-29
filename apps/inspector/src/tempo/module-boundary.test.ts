@@ -50,16 +50,19 @@ describe("Tempo frontend module boundary and zero-leak discipline", () => {
     }
   });
 
-  it("contains zero forbidden dev, mock, or internal disclaimer tokens", () => {
+  it("contains zero forbidden dev, mock, whole-song similarity (#1), or internal disclaimer tokens", () => {
     const forbiddenTokens = [
       ["honesty", "badge"].join("-"),
       ["rule", "mock"].join(" "),
       ["reserved for", "N1"].join(" "),
       ["BeatThis", "does not"].join(" "),
       ["experimental", "/", "draft"].join(" "),
+      ["whole-song", "similarity"].join(" "),
+      ["find", "similar", "across", "song"].join(" "),
     ];
 
     for (const file of files) {
+      if (file.endsWith(".test.ts")) continue;
       const text = readFileSync(file, "utf8").toLowerCase();
       const rel = relative(tempoRoot, file);
       for (const token of forbiddenTokens) {

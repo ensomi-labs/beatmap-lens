@@ -1,16 +1,5 @@
 <script setup lang="ts">
-import type {
-  Beat,
-  EditOp,
-  PatchOffer,
-  Range,
-  Segment,
-  SegmentRegime,
-  SnapCandidate,
-  SoundAnchor,
-  Span,
-  UnbeatCue,
-} from "ensomi";
+import type { ConstraintIntent, SegmentRegime } from "ensomi";
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import PanelSection from "../layout/PanelSection.vue";
 import type { PaneSpec } from "../layout/pane-layout";
@@ -41,25 +30,48 @@ import {
 import {
   type AuditionFilter,
   acceptOffer,
+  acceptOffersBatch,
   applySongAction,
   applySongOps,
+  type CorpusTrackItem,
   exportSong,
   fetchAuditionAudio,
   fetchSongAudioBytes,
   fetchWorkspace,
+  guessSongSounds,
+  type InboxSpan,
+  importWorkspacePaths,
   isAbortError,
+  type LandmarkSnapOption,
   openSongSession,
   openWorkspaceFolder,
   recomputeSong,
+  refitSongSoundSpan,
   rejectOffer,
+  rejectOffersBatch,
+  type SoundAuditionMode,
+  searchCorpusTracks,
   setClientWorkspaceDir,
   setHoldOffers,
+  snapSongBar,
   suggestSongSnaps,
+  type TempoBeatView,
+  type TempoBoundaryView,
+  type TempoEditCommand,
   type TempoHoldOffersResponse,
+  type TempoPulseOfferView,
+  type TempoSegmentView,
   type TempoSongSessionPayload,
   type TempoSongSummary,
+  type TempoSoundVersionView,
+  type TempoSoundView,
+  type TempoSoundVoiceItemView,
+  type TempoSpanView,
+  type TempoUnbeatView,
+  type TimeSpan,
   uploadAudioFiles,
 } from "./client";
+import { SoundCandidateAuditionPlayer } from "./sound-audition";
 import {
   AUDITION_FILTER_OPTIONS,
   AuditionSliceCache,
@@ -75,20 +87,22 @@ import {
   isNativeActivationTarget,
   isTypingTarget,
   SEGMENT_REGIME_LABELS,
-  SNAP_FAMILY_LABELS,
   SNAP_ROLE_LABELS,
+  SOUND_AUDITION_OPTIONS,
+  SOUND_VERSION_KIND_LABELS,
+  type SoundBarFocus,
   type StageVisualMode,
   sanitizeUserFacingText,
   type TempoSelection,
   type TempoSubMode,
 } from "./state";
 import TempoSegmentStrip from "./TempoSegmentStrip.vue";
-import TempoStage, { type LocatePhase } from "./TempoStage.vue";
+import TempoStage, { type LocatePhase, type StageSoundPreview } from "./TempoStage.vue";
 
 const leftSpec: PaneSpec = {
   id: "tempo-left",
   label: "Workspace",
-  defaultSize: 248,
+  defaultSize: 244,
   min: 184,
   max: 420,
 };
@@ -96,7 +110,7 @@ const leftSpec: PaneSpec = {
 const rightSpec: PaneSpec = {
   id: "tempo-right",
   label: "Inspector",
-  defaultSize: 308,
+  defaultSize: 312,
   min: 256,
   max: 480,
 };
@@ -104,6 +118,13 @@ const rightSpec: PaneSpec = {
 const playbackRates = [1, 0.75, 0.5, 0.25] as const;
 const nudgeStepsMs = [-15, -5, -2, 2, 5, 15] as const;
 const rangeShiftStepsMs = [-10, -2, 2, 10] as const;
+const corpusSources = [
+  { id: "all", label: "All" },
+  { id: "hard-songs", label: "Hard Songs" },
+  { id: "mania-4k", label: "Mania" },
+  { id: "std-taiko", label: "Std / Taiko" },
+] as const;
+
 const minimumPrerollMs = 120;
 const fineMsPerDevicePx = 0.5;
 const beatLoopHalfMs = 500;
@@ -176,11 +197,35 @@ const subMode = ref<TempoSubMode>("edit");
 const visualMode = ref<StageVisualMode>("both");
 const auditionFilter = ref<AuditionFilter>("mix");
 
-// Menus & dialogs
+// Menus, Corpus picker & dialogs
 const fileInputRef = ref<HTMLInputElement>();
 const folderMenuOpen = ref(false);
 const exportMenuOpen = ref(false);
+const corpusMenuOpen = ref(false);
 const folderPathInput = ref("");
+
+const corpusQuery = ref("");
+const corpusSource = ref<string>("all");
+const corpusItems = ref<CorpusTrackItem[]>([]);
+const corpusTotalMatched = ref(0);
+const corpusTotalIndexed = ref(0);
+const corpusLoading = ref(false);
+let corpusSearchTimer: ReturnType<typeof setTimeout> | undefined;
+let corpusAbort: AbortController | null = null;
+
+// Interactive Sound-Source Guessing state (#2)
+const guessPointerMode = ref(false);
+const guessingSound = ref(false);
+const refittingSound = ref(false);
+const snappingBar = ref(false);
+const activeSoundGroupId = ref<string | null>(null);
+const activeSoundVoiceOfferId = ref<string | null>(null);
+const checkedVoiceOfferIds = reactive(new Set<string>());
+const candidateBarFocus = ref<SoundBarFocus>("start");
+const soundAuditionMode = ref<SoundAuditionMode>("solo");
+const peeledCandidateIds = ref<string[]>([]);
+const soundGuessDismissedForProposalId = ref<string | null>(null);
+const soundAuditionPlayer = new SoundCandidateAuditionPlayer();
 
 // Async lifecycle flags & notices
 const loadingWorkspace = ref(false);
@@ -200,7 +245,7 @@ interface BoundSnapState {
   beatId: string;
   beatTimeSec: number;
   generation: number;
-  candidates: SnapCandidate[];
+  candidates: LandmarkSnapOption[];
 }
 
 interface ActiveAuditionCoverage {
@@ -218,7 +263,7 @@ interface QueuedNudge {
 
 // Selection, range, snaps, nudges, and offers
 const selection = ref<TempoSelection>({ kind: "none" });
-const activeRange = ref<Range | null>(null);
+const activeRange = ref<TimeSpan | null>(null);
 const rangeStartCursorSec = ref<number | null>(null);
 const rangeEndCursorSec = ref<number | null>(null);
 const snapState = ref<BoundSnapState | null>(null);
@@ -309,6 +354,7 @@ let inflightPrefetchSlice: {
 } | null = null;
 let stopPrefetchAfterCurrent = false;
 let recomputeAbort: AbortController | null = null;
+let soundGuessAbort: AbortController | null = null;
 
 const isSongReadyForActions = computed(
   () =>
@@ -341,9 +387,12 @@ const sourceSampleRate = computed(
   () => sessionPayload.value?.state.audio?.sampleRate ?? 44_100,
 );
 
-const segments = computed<Segment[]>(() => sessionPayload.value?.state.segments ?? []);
-const spans = computed<Span[]>(() => sessionPayload.value?.state.spans ?? []);
-const beats = computed<Beat[]>(() => {
+const segments = computed<TempoSegmentView[]>(() => sessionPayload.value?.state.segments ?? []);
+const boundaries = computed<TempoBoundaryView[]>(
+  () => sessionPayload.value?.state.boundaries ?? [],
+);
+const spans = computed<TempoSpanView[]>(() => sessionPayload.value?.state.spans ?? []);
+const beats = computed<TempoBeatView[]>(() => {
   const raw = sessionPayload.value?.state.beats ?? [];
   const curSong = loadedSongId.value;
   const seenIds = new Set<string>();
@@ -356,15 +405,19 @@ const beats = computed<Beat[]>(() => {
       ? inFlightPlacedBeats.get(`${songEpoch}::${curSong}::${b.id}`)
       : undefined;
     const nextSec = pending ?? optimistic?.timeSec;
-    return nextSec !== undefined ? { ...b, timeSec: nextSec } : b;
+    return nextSec !== undefined
+      ? { ...b, timeSec: nextSec, atUs: Math.round(nextSec * 1_000_000) }
+      : b;
   });
   if (curSong && inFlightPlacedBeats.size > 0) {
     for (const entry of inFlightPlacedBeats.values()) {
       if (entry.epoch === songEpoch && entry.songId === curSong && !seenIds.has(entry.id)) {
         mapped.push({
           id: entry.id,
+          atUs: Math.round(entry.timeSec * 1_000_000),
           timeSec: entry.timeSec,
           source: "user",
+          intent: "observe",
           revision: 1,
         });
       }
@@ -373,16 +426,20 @@ const beats = computed<Beat[]>(() => {
   }
   return mapped;
 });
-const unbeats = computed<UnbeatCue[]>(() => {
+
+const unbeats = computed<TempoUnbeatView[]>(() => {
   const raw = sessionPayload.value?.state.unbeats ?? [];
   const curSong = loadedSongId.value;
   if (!curSong || pendingEntityTimeSec.size === 0) return raw;
   return raw.map((u) => {
     const pending = pendingEntityTimeSec.get(entityNudgeKey(songEpoch, curSong, "unbeat", u.id));
-    return pending !== undefined ? { ...u, timeSec: pending } : u;
+    return pending !== undefined
+      ? { ...u, timeSec: pending, atUs: Math.round(pending * 1_000_000) }
+      : u;
   });
 });
-const sounds = computed<SoundAnchor[]>(() => {
+
+const sounds = computed<TempoSoundView[]>(() => {
   const raw = sessionPayload.value?.state.sounds ?? [];
   const curSong = loadedSongId.value;
   if (!curSong || pendingEntityTimeSec.size === 0) return raw;
@@ -391,8 +448,79 @@ const sounds = computed<SoundAnchor[]>(() => {
     return pending !== undefined ? { ...s, timeSec: pending } : s;
   });
 });
+
 const gridFit = computed(() => sessionPayload.value?.gridFit ?? []);
-const inboxSpans = computed<Span[]>(() => sessionPayload.value?.inboxSpans ?? []);
+const inboxSpans = computed<InboxSpan[]>(() => sessionPayload.value?.inboxSpans ?? []);
+
+// Active Sound Proposal & Version (#2)
+const activeSoundProposal = computed(() => {
+  const prop = sessionPayload.value?.state.soundProposal ?? null;
+  if (!prop || prop.versions.length === 0) return null;
+  if (soundGuessDismissedForProposalId.value === prop.proposalId) return null;
+  return prop;
+});
+
+const activeSoundVersions = computed<TempoSoundVersionView[]>(
+  () => activeSoundProposal.value?.versions ?? [],
+);
+
+const activeSoundVersion = computed<TempoSoundVersionView | undefined>(() => {
+  const versions = activeSoundVersions.value;
+  if (versions.length === 0) return undefined;
+  return versions.find((v) => v.groupId === activeSoundGroupId.value) ?? versions[0];
+});
+
+const activeSoundVoiceItem = computed<TempoSoundVoiceItemView | undefined>(() => {
+  const ver = activeSoundVersion.value;
+  if (!ver || ver.items.length === 0) return undefined;
+  if (activeSoundVoiceOfferId.value) {
+    const found = ver.items.find((it) => it.offerId === activeSoundVoiceOfferId.value);
+    if (found) return found;
+  }
+  return ver.items[0];
+});
+
+watch(
+  activeSoundVersion,
+  (ver) => {
+    checkedVoiceOfferIds.clear();
+    if (!ver) {
+      activeSoundVoiceOfferId.value = null;
+      return;
+    }
+    for (const item of ver.items) {
+      if (item.actionable) checkedVoiceOfferIds.add(item.offerId);
+    }
+    if (
+      !activeSoundVoiceOfferId.value ||
+      !ver.items.some((it) => it.offerId === activeSoundVoiceOfferId.value)
+    ) {
+      activeSoundVoiceOfferId.value = ver.items[0]?.offerId ?? null;
+    }
+  },
+  { immediate: true },
+);
+
+const stageSoundPreview = computed<StageSoundPreview | null>(() => {
+  const ver = activeSoundVersion.value;
+  if (!ver) return null;
+  const focusedVoice =
+    ver.items.length > 1 && activeSoundVoiceOfferId.value
+      ? ver.items.find((it) => it.offerId === activeSoundVoiceOfferId.value)
+      : ver.items[0];
+  const startUs = focusedVoice ? focusedVoice.startUs : ver.startUs;
+  const endUs = focusedVoice ? focusedVoice.endUs : ver.endUs;
+  return {
+    groupId: ver.groupId,
+    ...(focusedVoice ? { offerId: focusedVoice.offerId } : {}),
+    label: focusedVoice && ver.items.length > 1 ? focusedVoice.label : ver.label,
+    startUs,
+    endUs,
+    anchors: focusedVoice?.anchors ?? ver.items.flatMap((i) => i.anchors),
+    ...(ver.items.length > 1 ? { voiceItems: ver.items } : {}),
+    activeBar: candidateBarFocus.value,
+  };
+});
 
 const displayOffers = computed(() =>
   buildDisplayOffers(sessionPayload.value?.state.offers ?? []),
@@ -414,7 +542,7 @@ watch(
   { immediate: true },
 );
 
-const activeOffer = computed<PatchOffer | undefined>(() => {
+const activeOffer = computed<TempoPulseOfferView | undefined>(() => {
   const items = displayOffers.value;
   if (items.length === 0) return undefined;
   return items.find((i) => i.offer.id === selectedOfferId.value)?.offer ?? items[0]?.offer;
@@ -429,7 +557,7 @@ const activeBeatTimesMs = computed(() => {
   return source.map((b) => Math.round(b.timeSec * 1_000_000) / 1000);
 });
 
-const selectedSegment = computed<Segment | undefined>(() => {
+const selectedSegment = computed<TempoSegmentView | undefined>(() => {
   if (selection.value.kind === "segment") {
     const id = selection.value.id;
     const found = segments.value.find((s) => s.id === id);
@@ -442,13 +570,19 @@ const selectedSegmentId = computed(() =>
   selection.value.kind === "segment" ? selection.value.id : (selectedSegment.value?.id ?? null),
 );
 
+const selectedBoundary = computed<TempoBoundaryView | undefined>(() => {
+  if (selection.value.kind !== "boundary") return undefined;
+  const id = selection.value.id;
+  return boundaries.value.find((b) => b.id === id);
+});
+
 const selectedBeat = computed(() => {
   if (selection.value.kind !== "beat") return undefined;
   const id = selection.value.id;
   return beats.value.find((b) => b.id === id);
 });
 
-const snapCandidates = computed<SnapCandidate[]>(() => {
+const snapCandidates = computed<LandmarkSnapOption[]>(() => {
   const current = snapState.value;
   const beat = selectedBeat.value;
   if (
@@ -477,16 +611,75 @@ const selectedSound = computed(() => {
   return sounds.value.find((s) => s.id === id);
 });
 
+const selectedSoundBarFocus = computed<SoundBarFocus>(() =>
+  selection.value.kind === "sound" ? (selection.value.bar ?? "start") : "start",
+);
+
 const selectedSoundGridFit = computed(() => {
   const s = selectedSound.value;
   if (!s) return undefined;
   return gridFit.value.find((g) => g.soundId === s.id);
 });
 
+/** Unified Snap Key (`S`) active target resolution across Sound bars, Boundary, and Beat. */
+const activeSnapTarget = computed<
+  | {
+      kind: "candidate_start" | "candidate_end";
+      groupId: string;
+      offerId?: string;
+      startUs: number;
+      endUs: number;
+      label: string;
+    }
+  | { kind: "sound_start" | "sound_end"; id: string; label: string }
+  | { kind: "boundary"; id: string; label: string }
+  | { kind: "beat"; id: string; label: string }
+  | null
+>(() => {
+  if (selection.value.kind === "sound" && selectedSound.value) {
+    const bar = selectedSoundBarFocus.value;
+    return {
+      kind: bar === "end" ? "sound_end" : "sound_start",
+      id: selectedSound.value.id,
+      label: bar === "end" ? "Snap sound end bar (S)" : "Snap sound start bar (S)",
+    };
+  }
+  if (selection.value.kind === "boundary" && selectedBoundary.value) {
+    return {
+      kind: "boundary",
+      id: selectedBoundary.value.id,
+      label: "Snap section boundary (S)",
+    };
+  }
+  if (selection.value.kind === "beat" && selectedBeat.value) {
+    return {
+      kind: "beat",
+      id: selectedBeat.value.id,
+      label: "Snap beat to landmark (S)",
+    };
+  }
+  if (stageSoundPreview.value) {
+    const prev = stageSoundPreview.value;
+    return {
+      kind: prev.activeBar === "end" ? "candidate_end" : "candidate_start",
+      groupId: prev.groupId,
+      ...(prev.offerId ? { offerId: prev.offerId } : {}),
+      startUs: prev.startUs,
+      endUs: prev.endUs,
+      label:
+        prev.activeBar === "end"
+          ? "Snap candidate end bar (S)"
+          : "Snap candidate start bar (S)",
+    };
+  }
+  return null;
+});
+
 const selectionPanelTitle = computed(() => {
   if (selection.value.kind === "beat" && selectedBeat.value) return "Beat · Fine-Tune";
   if (selection.value.kind === "unbeat" && selectedUnbeat.value) return "Unbeat · Fine-Tune";
-  if (selection.value.kind === "sound" && selectedSound.value) return "Sound";
+  if (selection.value.kind === "sound" && selectedSound.value) return "Sound · Localization";
+  if (selection.value.kind === "boundary" && selectedBoundary.value) return "Boundary · Fine-Tune";
   if (selection.value.kind === "range" && activeRange.value) return "Range";
   if (selectedSegment.value) {
     const idx = segments.value.findIndex((s) => s.id === selectedSegment.value?.id);
@@ -515,10 +708,13 @@ const toolbarStatus = computed(() => {
   if (openingSong.value || loadingWorkspace.value || audioState.value === "loading") {
     return { tone: "warn", text: "Analyzing…" };
   }
+  if (guessingSound.value) {
+    return { tone: "warn", text: "Guessing…" };
+  }
   if (auditionRendering.value) {
     return { tone: "warn", text: "Rendering filter…" };
   }
-  if (recomputing.value || updatingEdit.value) {
+  if (recomputing.value || updatingEdit.value || refittingSound.value || snappingBar.value) {
     return { tone: "warn", text: "Updating…" };
   }
   if (activeSongSummary.value?.ready) {
@@ -662,7 +858,7 @@ function resolveAuditionWindow(
   songId: string,
   playheadSec: number,
   forwardBias: boolean,
-): Range {
+): TimeSpan {
   if (isAnchorWindowReusable(auditionAnchorWindow, songId, playheadSec, forwardBias)) {
     return { t0: auditionAnchorWindow.startSec, t1: auditionAnchorWindow.endSec };
   }
@@ -682,7 +878,7 @@ function resolveAuditionWindow(
 function applyDecodedAuditionSlice(
   songId: string,
   targetFilter: AuditionFilter,
-  win: Range,
+  win: TimeSpan,
   slice: DecodedAuditionSlice,
   engineKey: string,
 ) {
@@ -740,7 +936,7 @@ async function fetchAndDecodeAuditionSlice(
   capturedEpoch: number,
   songId: string,
   filter: AuditionFilter,
-  win: Range,
+  win: TimeSpan,
   targetEngine: StageAudioEngine,
   signal: AbortSignal,
 ): Promise<DecodedAuditionSlice | null> {
@@ -787,7 +983,7 @@ async function fetchAndDecodeAuditionSlice(
   return entry;
 }
 
-function scheduleAuditionPrefetch(nextWinHint?: Range) {
+function scheduleAuditionPrefetch(nextWinHint?: TimeSpan) {
   if (
     disposed ||
     subMode.value !== "audition" ||
@@ -811,7 +1007,7 @@ function scheduleAuditionPrefetch(nextWinHint?: Range) {
   }, 15);
 }
 
-async function runAuditionPrefetch(nextWinHint?: Range) {
+async function runAuditionPrefetch(nextWinHint?: TimeSpan) {
   if (
     disposed ||
     subMode.value !== "audition" ||
@@ -835,7 +1031,7 @@ async function runAuditionPrefetch(nextWinHint?: Range) {
   const targetEngine = engine;
   const curFilter = auditionFilter.value;
 
-  const tasks: Array<{ filter: AuditionFilter; win: Range; key: string }> = [];
+  const tasks: Array<{ filter: AuditionFilter; win: TimeSpan; key: string }> = [];
   if (nextWinHint && curFilter !== "mix") {
     const nextKey = sliceCacheKey(capturedEpoch, songId, curFilter, nextWinHint.t0, nextWinHint.t1);
     if (!auditionSliceCache.has(nextKey)) {
@@ -912,7 +1108,6 @@ async function runAuditionPrefetch(nextWinHint?: Range) {
       if (stopPrefetchAfterCurrent) break;
     }
   } catch {
-    // Background pre-warm errors or aborts never disturb foreground UI state.
   } finally {
     if (auditionPrefetchAbort === controller) {
       auditionPrefetchAbort = null;
@@ -966,6 +1161,7 @@ async function ensureEngine(preferredRate: number): Promise<StageAudioEngine> {
   };
   created.setVolume(preferences.value.volume);
   created.setClickVolume(preferences.value.clickVolume);
+  soundAuditionPlayer.setVolume(preferences.value.volume);
   engine = created;
   return created;
 }
@@ -1323,6 +1519,8 @@ function resetActiveSongContext() {
   songOpenAbort = null;
   recomputeAbort?.abort();
   recomputeAbort = null;
+  soundGuessAbort?.abort();
+  soundGuessAbort = null;
   auditionAbort?.abort();
   auditionAbort = null;
   inFlightAuditionTarget = null;
@@ -1330,6 +1528,7 @@ function resetActiveSongContext() {
   activeAuditionWindow.value = null;
   clearAuditionSongMemory();
   clearSnapState();
+  soundAuditionPlayer.clear();
 
   stop();
   engine?.unload();
@@ -1346,6 +1545,13 @@ function resetActiveSongContext() {
   sessionPayload.value = null;
   openingSong.value = false;
   recomputing.value = false;
+  guessingSound.value = false;
+  refittingSound.value = false;
+  snappingBar.value = false;
+  activeSoundGroupId.value = null;
+  activeSoundVoiceOfferId.value = null;
+  peeledCandidateIds.value = [];
+  soundGuessDismissedForProposalId.value = null;
   exportingFormat.value = null;
   inFlightEditCount.value = 0;
   queuedEntityNudges.clear();
@@ -1388,23 +1594,101 @@ function applyPayload(payload: TempoSongSessionPayload, options?: { checkLocalIn
   sessionPayload.value = payload;
   syncSummaryIntoSongsList(payload.songSummary);
 
+  const sp = payload.state.soundProposal;
+  if (sp && sp.versions.length > 0 && soundGuessDismissedForProposalId.value !== sp.proposalId) {
+    if (!activeSoundGroupId.value || !sp.versions.some((v) => v.groupId === activeSoundGroupId.value)) {
+      activeSoundGroupId.value = sp.versions[0]?.groupId ?? null;
+    }
+  }
+
   if (options?.checkLocalInvalidation) {
     const nextOffers = payload.state.offers;
-    const hasInvalidLocal = nextOffers.some(
-      (o) => o.scopeKind === "local" && o.status === "invalid",
-    );
     const hasValidOther = nextOffers.some(
       (o) => o.scopeKind !== "local" && (o.status === "valid" || o.status === "stale"),
     );
-    if ((hasInvalidLocal || prevValidLocalCount > 0) && hasValidOther) {
+    if (prevValidLocalCount > 0 && hasValidOther) {
       const nextValidLocal = nextOffers.filter(
         (o) => o.scopeKind === "local" && (o.status === "valid" || o.status === "stale"),
       ).length;
-      if (hasInvalidLocal || nextValidLocal < prevValidLocalCount) {
+      if (nextValidLocal < prevValidLocalCount) {
         notice.value =
           "Local suggestion skipped because that passage was edited; suggestions for other sections remain ready.";
       }
     }
+  }
+}
+
+// Multi-Corpus Search & 1-Click Non-Copying Import
+function scheduleCorpusSearch(immediate = false) {
+  clearTimeout(corpusSearchTimer);
+  const run = async () => {
+    corpusAbort?.abort();
+    const controller = new AbortController();
+    corpusAbort = controller;
+    corpusLoading.value = true;
+    try {
+      const res = await searchCorpusTracks({
+        q: corpusQuery.value,
+        source: corpusSource.value,
+        limit: 40,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || disposed) return;
+      corpusItems.value = res.items;
+      corpusTotalMatched.value = res.totalMatched;
+      corpusTotalIndexed.value = res.totalIndexed;
+    } catch (cause) {
+      if (!isAbortError(cause) && !controller.signal.aborted) {
+        reportError(cause);
+      }
+    } finally {
+      if (corpusAbort === controller) {
+        corpusLoading.value = false;
+      }
+    }
+  };
+  if (immediate) {
+    void run();
+  } else {
+    corpusSearchTimer = setTimeout(() => {
+      corpusSearchTimer = undefined;
+      void run();
+    }, 100);
+  }
+}
+
+function toggleCorpusMenu() {
+  corpusMenuOpen.value = !corpusMenuOpen.value;
+  folderMenuOpen.value = false;
+  exportMenuOpen.value = false;
+  if (corpusMenuOpen.value) {
+    scheduleCorpusSearch(true);
+  }
+}
+
+async function handleImportCorpusItem(item: CorpusTrackItem) {
+  corpusMenuOpen.value = false;
+  loadingWorkspace.value = true;
+  error.value = "";
+  try {
+    const res = await importWorkspacePaths([item.audioPath], {
+      titles: { [item.audioPath]: item.displayTitle },
+      copyIntoWorkspace: false,
+      workspaceDir: workspaceDir.value,
+    });
+    if (disposed) return;
+    workspaceDir.value = res.workspaceDir;
+    setClientWorkspaceDir(res.workspaceDir);
+    folderPathInput.value = res.workspaceDir ?? "";
+    songs.value = res.songs;
+    const targetId = res.songId ?? res.importedSongIds[0] ?? res.activeSongId;
+    if (targetId) {
+      await selectSong(targetId);
+    }
+  } catch (cause) {
+    reportError(cause);
+  } finally {
+    loadingWorkspace.value = false;
   }
 }
 
@@ -1447,6 +1731,7 @@ async function handleOpenFolder() {
   loadingWorkspace.value = true;
   error.value = "";
   folderMenuOpen.value = false;
+  corpusMenuOpen.value = false;
   try {
     const ws = await openWorkspaceFolder(dir);
     if (disposed) return;
@@ -1484,8 +1769,6 @@ async function onImportFilesSelected(event: Event) {
   loadingWorkspace.value = true;
   error.value = "";
   try {
-    // Do NOT pass `?dir=` when uploading into an already-open workspace so custom stateDir is preserved;
-    // send `X-Tempo-Workspace-Dir` header when workspaceDir is non-empty to guard against multi-tab switches!
     const uploaded = await uploadAudioFiles(fileList, {
       workspaceDir: workspaceDir.value,
     });
@@ -1584,7 +1867,6 @@ function fitWholeSong() {
     );
     return;
   }
-  // Show a comfortable initial 24s window on long songs, or full song if shorter.
   const initialEndMs = Math.min(bounds.value.endMs, 24_000);
   setView(fitView({ startMs: 0, endMs: initialEndMs }, stageWidth.value));
 }
@@ -1592,7 +1874,20 @@ function fitWholeSong() {
 function zoomAnchorMs(): number {
   if (selectedBeat.value) return selectedBeat.value.timeSec * 1000;
   if (selectedUnbeat.value) return selectedUnbeat.value.timeSec * 1000;
-  if (selectedSound.value) return selectedSound.value.timeSec * 1000;
+  if (selectedSound.value) {
+    return (
+      (selectedSoundBarFocus.value === "end"
+        ? selectedSound.value.endSec
+        : selectedSound.value.startSec) * 1000
+    );
+  }
+  if (stageSoundPreview.value) {
+    return (
+      (stageSoundPreview.value.activeBar === "end"
+        ? stageSoundPreview.value.endUs
+        : stageSoundPreview.value.startUs) / 1000
+    );
+  }
   return shownPlayheadMs();
 }
 
@@ -1630,6 +1925,7 @@ function shownPlayheadMs(): number {
 
 async function startPlayback(fromMs: number, endMs: number, loop: boolean) {
   if (!engine || audioState.value !== "ready") return;
+  soundAuditionPlayer.stop();
   error.value = "";
   try {
     const started = await engine.play({
@@ -1684,6 +1980,7 @@ function transportStep() {
 
 function stop() {
   clearTimeout(transportTimer);
+  soundAuditionPlayer.stop();
   const shown = engine?.stop(0);
   if (playing.value && shown !== undefined) playheadMs.value = clampToBounds(shown);
   motion.value = undefined;
@@ -1821,6 +2118,432 @@ function toggleFlamCheck() {
   togglePlayback();
 }
 
+// ============================================================================
+// Interactive Sound-Source Guessing, Layer Peeling, Split & Solo/Residual (#2)
+// ============================================================================
+
+function playActiveSoundCandidate(overrideCandidateId?: string, overrideSoundId?: string) {
+  const songId = loadedSongId.value;
+  if (!songId || !engine) return;
+  let candidateId = overrideCandidateId;
+  let soundId = overrideSoundId;
+
+  if (!candidateId) {
+    if (selection.value.kind === "sound" && selectedSound.value) {
+      candidateId = selectedSound.value.auditionCandidateId ?? selectedSound.value.id;
+      soundId = selectedSound.value.id;
+    } else if (activeSoundVersion.value) {
+      const ver = activeSoundVersion.value;
+      const focusedVoice =
+        ver.items.length > 1 && activeSoundVoiceOfferId.value
+          ? ver.items.find((it) => it.offerId === activeSoundVoiceOfferId.value)
+          : undefined;
+      candidateId = focusedVoice?.auditionCandidateId ?? ver.auditionCandidateId;
+    }
+  }
+  if (!candidateId) return;
+  if (playing.value) stop();
+  void soundAuditionPlayer.playCandidate(engine.context, {
+    songId,
+    candidateId,
+    ...(soundId ? { soundId } : {}),
+    mode: soundAuditionMode.value,
+  });
+}
+
+function setSoundAuditionModeAndPlay(mode: SoundAuditionMode) {
+  soundAuditionMode.value = mode;
+  playActiveSoundCandidate();
+}
+
+function selectSoundVersion(version: TempoSoundVersionView, autoPlay = true) {
+  activeSoundGroupId.value = version.groupId;
+  activeSoundVoiceOfferId.value = version.items[0]?.offerId ?? null;
+  candidateBarFocus.value = "start";
+  bringIntoView(version.startSec * 1000);
+  if (autoPlay) {
+    playActiveSoundCandidate(version.auditionCandidateId);
+  }
+}
+
+function selectSoundVoiceItem(item: TempoSoundVoiceItemView, autoPlay = true) {
+  activeSoundVoiceOfferId.value = item.offerId;
+  candidateBarFocus.value = "start";
+  if (autoPlay) {
+    playActiveSoundCandidate(item.auditionCandidateId);
+  }
+}
+
+function toggleVoiceChecked(offerId: string) {
+  if (checkedVoiceOfferIds.has(offerId)) {
+    checkedVoiceOfferIds.delete(offerId);
+  } else {
+    checkedVoiceOfferIds.add(offerId);
+  }
+}
+
+async function runGuessSoundsAt(
+  timeSec: number,
+  extra?: {
+    windowStartUs?: number;
+    windowEndUs?: number;
+    rejectedCandidateIds?: readonly string[];
+    rejectOfferIds?: readonly string[];
+    parentCandidateId?: string;
+    refineMode?: string;
+    preservePeeled?: boolean;
+  },
+) {
+  if (!isSongReadyForActions.value) return;
+  const capturedSongId = loadedSongId.value;
+  const capturedEpoch = songEpoch;
+  if (!capturedSongId) return;
+
+  soundGuessAbort?.abort();
+  const controller = new AbortController();
+  soundGuessAbort = controller;
+  guessingSound.value = true;
+  error.value = "";
+  soundGuessDismissedForProposalId.value = null;
+  if (!extra?.preservePeeled) {
+    peeledCandidateIds.value = [];
+  }
+
+  const clickUs = Math.round(Math.min(durationSec.value, Math.max(0, timeSec)) * 1_000_000);
+
+  try {
+    const res = await guessSongSounds(
+      capturedSongId,
+      {
+        clickUs,
+        ...(extra?.windowStartUs !== undefined ? { windowStartUs: extra.windowStartUs } : {}),
+        ...(extra?.windowEndUs !== undefined ? { windowEndUs: extra.windowEndUs } : {}),
+        rejectedCandidateIds: extra?.rejectedCandidateIds ?? peeledCandidateIds.value,
+        ...(extra?.rejectOfferIds ? { rejectOfferIds: extra.rejectOfferIds } : {}),
+        ...(extra?.parentCandidateId ? { parentCandidateId: extra.parentCandidateId } : {}),
+        ...(extra?.refineMode ? { refineMode: extra.refineMode } : {}),
+      },
+      controller.signal,
+    );
+    if (
+      controller.signal.aborted ||
+      disposed ||
+      capturedEpoch !== songEpoch ||
+      selectedSongId.value !== capturedSongId ||
+      loadedSongId.value !== capturedSongId
+    ) {
+      return;
+    }
+
+    selection.value = { kind: "none" };
+    candidateBarFocus.value = "start";
+    const firstVer = res.state.soundProposal?.versions[0];
+    activeSoundGroupId.value = firstVer?.groupId ?? null;
+    activeSoundVoiceOfferId.value = firstVer?.items[0]?.offerId ?? null;
+    applyPayload(res);
+
+    if (firstVer) {
+      workspaceFrame.value?.showPane("right");
+      bringIntoView(firstVer.startSec * 1000);
+      playActiveSoundCandidate(firstVer.auditionCandidateId);
+    } else {
+      notice.value = "No isolated sound layer found at that timestamp.";
+    }
+  } catch (cause) {
+    if (!isAbortError(cause) && !controller.signal.aborted && capturedEpoch === songEpoch) {
+      reportError(cause);
+    }
+  } finally {
+    if (soundGuessAbort === controller && capturedEpoch === songEpoch) {
+      guessingSound.value = false;
+    }
+  }
+}
+
+function handlePeelActiveVersion() {
+  const prop = activeSoundProposal.value;
+  const ver = activeSoundVersion.value;
+  if (!prop || !ver) return;
+  const nextPeeled = Array.from(
+    new Set([
+      ...peeledCandidateIds.value,
+      ver.auditionCandidateId,
+      ...ver.items.map((it) => it.candidateId),
+    ]),
+  );
+  peeledCandidateIds.value = nextPeeled;
+  void runGuessSoundsAt(prop.clickUs / 1_000_000, {
+    windowStartUs: prop.windowStartUs,
+    windowEndUs: prop.windowEndUs,
+    rejectedCandidateIds: nextPeeled,
+    rejectOfferIds: ver.includedOfferIds,
+    refineMode: "peel_residual",
+    preservePeeled: true,
+  });
+}
+
+function handleResetPeeled() {
+  const prop = activeSoundProposal.value;
+  if (!prop) return;
+  peeledCandidateIds.value = [];
+  void runGuessSoundsAt(prop.clickUs / 1_000_000, {
+    windowStartUs: prop.windowStartUs,
+    windowEndUs: prop.windowEndUs,
+  });
+}
+
+function handleSplitSublayers() {
+  if (selection.value.kind === "sound" && selectedSound.value) {
+    const s = selectedSound.value;
+    void runGuessSoundsAt(s.timeSec, {
+      windowStartUs: s.startUs,
+      windowEndUs: s.endUs,
+      ...(s.auditionCandidateId ? { parentCandidateId: s.auditionCandidateId } : {}),
+      refineMode: "split_sublayers",
+    });
+    return;
+  }
+  const prop = activeSoundProposal.value;
+  const ver = activeSoundVersion.value;
+  if (!prop || !ver) return;
+  const focusedVoice = activeSoundVoiceItem.value;
+  const parentId = focusedVoice?.candidateId ?? ver.auditionCandidateId;
+  void runGuessSoundsAt(prop.clickUs / 1_000_000, {
+    windowStartUs: ver.startUs,
+    windowEndUs: ver.endUs,
+    parentCandidateId: parentId,
+    refineMode: "split_sublayers",
+    preservePeeled: true,
+  });
+}
+
+async function handleAcceptSoundOffers(offerIds: readonly string[]) {
+  if (!isSongReadyForActions.value || offerIds.length === 0) return;
+  const capturedSongId = loadedSongId.value;
+  const capturedEpoch = songEpoch;
+  if (!capturedSongId) return;
+
+  await enqueueOnEditChain(async () => {
+    if (
+      disposed ||
+      capturedEpoch !== songEpoch ||
+      selectedSongId.value !== capturedSongId ||
+      loadedSongId.value !== capturedSongId
+    ) {
+      return;
+    }
+    inFlightEditCount.value += 1;
+    error.value = "";
+    try {
+      const res = await acceptOffersBatch(capturedSongId, offerIds);
+      if (
+        disposed ||
+        capturedEpoch !== songEpoch ||
+        selectedSongId.value !== capturedSongId ||
+        loadedSongId.value !== capturedSongId
+      ) {
+        return;
+      }
+      applyPayload(res);
+      cuesDirty.value = true;
+      const firstAcceptedSoundId = res.acceptedSoundIds?.[0];
+      if (firstAcceptedSoundId) {
+        selection.value = { kind: "sound", id: firstAcceptedSoundId, bar: "start" };
+      }
+    } catch (cause) {
+      if (!disposed && capturedEpoch === songEpoch && selectedSongId.value === capturedSongId) {
+        reportError(cause);
+      }
+    } finally {
+      if (capturedEpoch === songEpoch) {
+        inFlightEditCount.value = Math.max(0, inFlightEditCount.value - 1);
+      }
+    }
+  });
+}
+
+function handleAcceptActiveSoundVersion() {
+  const ver = activeSoundVersion.value;
+  if (!ver?.actionable) return;
+  if (ver.items.length > 1 && checkedVoiceOfferIds.size > 0) {
+    const selectedIds = ver.items
+      .filter((it) => checkedVoiceOfferIds.has(it.offerId) && it.actionable)
+      .map((it) => it.offerId);
+    if (selectedIds.length > 0) {
+      void handleAcceptSoundOffers(selectedIds);
+      return;
+    }
+  }
+  void handleAcceptSoundOffers(ver.includedOfferIds);
+}
+
+async function handleDismissSoundGuess() {
+  const prop = activeSoundProposal.value;
+  if (!prop) return;
+  soundAuditionPlayer.stop();
+  soundGuessDismissedForProposalId.value = prop.proposalId;
+  const pendingIds = prop.versions.flatMap((v) =>
+    v.items.filter((i) => i.actionable).map((i) => i.offerId),
+  );
+  if (pendingIds.length > 0 && loadedSongId.value) {
+    try {
+      const res = await rejectOffersBatch(loadedSongId.value, pendingIds);
+      applyPayload(res);
+    } catch {}
+  }
+}
+
+async function handleRefitCandidateSpan(startUs: number, endUs: number, bar: SoundBarFocus) {
+  if (!isSongReadyForActions.value) return;
+  const capturedSongId = loadedSongId.value;
+  const capturedEpoch = songEpoch;
+  const ver = activeSoundVersion.value;
+  if (!capturedSongId || !ver) return;
+
+  candidateBarFocus.value = bar;
+  refittingSound.value = true;
+  error.value = "";
+  try {
+    const focusedOfferId =
+      ver.items.length > 1 ? (activeSoundVoiceOfferId.value ?? undefined) : undefined;
+    const res = await refitSongSoundSpan(capturedSongId, {
+      groupId: ver.groupId,
+      ...(focusedOfferId ? { offerId: focusedOfferId } : {}),
+      startUs,
+      endUs,
+    });
+    if (
+      disposed ||
+      capturedEpoch !== songEpoch ||
+      selectedSongId.value !== capturedSongId ||
+      loadedSongId.value !== capturedSongId
+    ) {
+      return;
+    }
+    if (res.refit?.groupId) {
+      activeSoundGroupId.value = res.refit.groupId;
+    }
+    if (res.refit?.offerId) {
+      activeSoundVoiceOfferId.value = res.refit.offerId;
+    }
+    applyPayload(res);
+    if (res.refit?.auditionCandidateId) {
+      playActiveSoundCandidate(res.refit.auditionCandidateId);
+    }
+  } catch (cause) {
+    if (!disposed && capturedEpoch === songEpoch) reportError(cause);
+  } finally {
+    if (capturedEpoch === songEpoch) refittingSound.value = false;
+  }
+}
+
+async function handleRefitAcceptedSoundSpan(
+  soundId: string,
+  startUs: number,
+  endUs: number,
+  bar: SoundBarFocus,
+) {
+  if (!isSongReadyForActions.value) return;
+  const capturedSongId = loadedSongId.value;
+  const capturedEpoch = songEpoch;
+  if (!capturedSongId) return;
+
+  selection.value = { kind: "sound", id: soundId, bar };
+  refittingSound.value = true;
+  error.value = "";
+  try {
+    const res = await refitSongSoundSpan(capturedSongId, {
+      soundId,
+      startUs,
+      endUs,
+    });
+    if (
+      disposed ||
+      capturedEpoch !== songEpoch ||
+      selectedSongId.value !== capturedSongId ||
+      loadedSongId.value !== capturedSongId
+    ) {
+      return;
+    }
+    applyPayload(res);
+    cuesDirty.value = true;
+    if (res.refit?.auditionCandidateId) {
+      playActiveSoundCandidate(res.refit.auditionCandidateId, soundId);
+    }
+  } catch (cause) {
+    if (!disposed && capturedEpoch === songEpoch) reportError(cause);
+  } finally {
+    if (capturedEpoch === songEpoch) refittingSound.value = false;
+  }
+}
+
+// ============================================================================
+// Unified `Snap Key` (`S` key + `Snap` toolbar button)
+// ============================================================================
+
+async function triggerUnifiedSnap() {
+  if (!isSongReadyForActions.value) return;
+  const target = activeSnapTarget.value;
+  const capturedSongId = loadedSongId.value;
+  const capturedEpoch = songEpoch;
+  if (!capturedSongId || !target) return;
+
+  snappingBar.value = true;
+  error.value = "";
+  try {
+    const res = await snapSongBar(
+      capturedSongId,
+      "id" in target
+        ? {
+            kind: target.kind,
+            id: target.id,
+            maxDistanceUs: 120_000,
+          }
+        : {
+            kind: target.kind,
+            groupId: target.groupId,
+            ...(target.offerId ? { offerId: target.offerId } : {}),
+            startUs: target.startUs,
+            endUs: target.endUs,
+            maxDistanceUs: 120_000,
+          },
+    );
+    if (
+      disposed ||
+      capturedEpoch !== songEpoch ||
+      selectedSongId.value !== capturedSongId ||
+      loadedSongId.value !== capturedSongId
+    ) {
+      return;
+    }
+    const maybeRefit = (res as { refit?: { groupId?: string; offerId?: string } }).refit;
+    if (maybeRefit?.groupId) {
+      activeSoundGroupId.value = maybeRefit.groupId;
+    }
+    if (maybeRefit?.offerId) {
+      activeSoundVoiceOfferId.value = maybeRefit.offerId;
+    }
+    applyPayload(res);
+    if (res.snapped) {
+      cuesDirty.value = true;
+      if (
+        target.kind === "sound_start" ||
+        target.kind === "sound_end" ||
+        target.kind === "candidate_start" ||
+        target.kind === "candidate_end"
+      ) {
+        playActiveSoundCandidate();
+      }
+    } else {
+      notice.value = "No acoustic landmark found within ±120 ms of the active bar.";
+    }
+  } catch (cause) {
+    if (!disposed && capturedEpoch === songEpoch) reportError(cause);
+  } finally {
+    if (capturedEpoch === songEpoch) snappingBar.value = false;
+  }
+}
+
 // Micro-assist snaps (`suggestSongSnaps` — selection-bound & zero `.jsonl` trace writes!)
 function requestSnapsForBeat(beatId: string, beatTimeSec: number, debounced = true) {
   clearSnapState();
@@ -1906,10 +2629,21 @@ function handleStageSelect(next: TempoSelection) {
   if (next.kind === "beat" && isSongReadyForActions.value) {
     const beat = beats.value.find((b) => b.id === next.id);
     if (beat) requestSnapsForBeat(beat.id, beat.timeSec, true);
+  } else if (next.kind === "sound" && isSongReadyForActions.value && engine && loadedSongId.value) {
+    const snd = sounds.value.find((s) => s.id === next.id);
+    if (snd && snd.source !== "import") {
+      soundAuditionPlayer.prefetchAllModes(
+        engine.context,
+        loadedSongId.value,
+        snd.auditionCandidateId ?? snd.id,
+        soundAuditionMode.value,
+        snd.id,
+      );
+    }
   }
 }
 
-function handleRangeSelect(range: Range) {
+function handleRangeSelect(range: TimeSpan) {
   clearSnapState();
   activeRange.value = range;
   selection.value = { kind: "range", t0: range.t0, t1: range.t1 };
@@ -2007,7 +2741,7 @@ function scheduleEntityNudge(kind: "beat" | "unbeat" | "sound", id: string, next
         queuedEntityNudges.delete(entityKey);
         if (!item) break;
 
-        const op: EditOp =
+        const op: TempoEditCommand =
           item.kind === "beat"
             ? { op: "move_beat", id: item.id, timeSec: item.timeSec, source: "user" }
             : item.kind === "unbeat"
@@ -2086,11 +2820,11 @@ function scheduleEntityNudge(kind: "beat" | "unbeat" | "sound", id: string, next
 
 // Edits & Undo/Redo
 async function commitOps(
-  ops: EditOp | EditOp[],
+  ops: TempoEditCommand | TempoEditCommand[],
   options?: {
     markCuesDirty?: boolean;
-    afterSelect?: TempoSelection;
-    snapBeat?: { id: string; timeSec: number };
+    afterSelect?: TempoSelection | ((res: TempoSongSessionPayload) => TempoSelection);
+    snapBeat?: { id: string; timeSec: number } | ((res: TempoSongSessionPayload) => { id: string; timeSec: number } | null);
   },
 ) {
   if (!isSongReadyForActions.value) return;
@@ -2125,10 +2859,15 @@ async function commitOps(
       applyPayload(payload, { checkLocalInvalidation: true });
       if (options?.markCuesDirty) cuesDirty.value = true;
       if (options?.afterSelect) {
-        selection.value = options.afterSelect;
+        selection.value =
+          typeof options.afterSelect === "function"
+            ? options.afterSelect(payload)
+            : options.afterSelect;
       }
       if (options?.snapBeat) {
-        requestSnapsForBeat(options.snapBeat.id, options.snapBeat.timeSec, false);
+        const sb =
+          typeof options.snapBeat === "function" ? options.snapBeat(payload) : options.snapBeat;
+        if (sb) requestSnapsForBeat(sb.id, sb.timeSec, false);
       }
     } catch (cause) {
       if (!disposed && capturedEpoch === songEpoch && selectedSongId.value === capturedSongId) {
@@ -2190,11 +2929,6 @@ async function performUndoRedo(action: "undo" | "redo") {
   });
 }
 
-/**
- * Live-tap cursor for `Beat` (`B`), `Unbeat` (`U`), and `Sound` (`N`):
- * while playing, strictly uses `engine.heardAt(eventTimeStamp)` and ignores taps
- * (`null`) if audible output has not started yet instead of falling back to visual playhead!
- */
 function liveTapCursorSec(eventTimeStamp: number): number | null {
   if (!isSongReadyForActions.value || durationSec.value <= 0) return null;
   if (playing.value || engine?.starting) {
@@ -2253,6 +2987,7 @@ function placeBeatAt(timeSec: number) {
         op: "move_beat",
         id: targetId,
         timeSec: clamped,
+        intent: "observe",
         source: "user",
       },
       {
@@ -2269,7 +3004,7 @@ function placeBeatAt(timeSec: number) {
     return;
   }
 
-  const id = crypto.randomUUID();
+  const id = `beat:${crypto.randomUUID()}`;
   const optKey = `${capturedEpoch}::${curSong}::${id}`;
   inFlightPlacedBeats.set(optKey, {
     epoch: capturedEpoch,
@@ -2280,8 +3015,10 @@ function placeBeatAt(timeSec: number) {
   selection.value = { kind: "beat", id };
   void commitOps(
     {
-      op: "upsert_beat",
-      beat: { id, timeSec: clamped, source: "user" },
+      op: "place_beat",
+      id,
+      timeSec: clamped,
+      intent: "observe",
     },
     {
       markCuesDirty: true,
@@ -2296,19 +3033,53 @@ function placeBeatAt(timeSec: number) {
   });
 }
 
-function placeUnbeatAt(timeSec: number, isLivePlaying = false) {
+function setBeatIntent(beatId: string, intent: ConstraintIntent) {
   if (!isSongReadyForActions.value) return;
-  const clamped = Number(Math.min(durationSec.value, Math.max(0, timeSec)).toFixed(6));
-  const id = crypto.randomUUID();
-  const captureRadiusSec = computeUnbeatCaptureRadiusSec(view.value.msPerPx, isLivePlaying);
+  void commitOps(
+    {
+      op: "set_intent",
+      targetKind: "beat",
+      id: beatId,
+      intent,
+    },
+    {
+      markCuesDirty: true,
+      afterSelect: { kind: "beat", id: beatId },
+    },
+  );
+}
+
+function convertSelectedBeatToUnbeat() {
+  const b = selectedBeat.value;
+  if (!isSongReadyForActions.value || !b) return;
   clearSnapState();
   void commitOps(
     {
-      op: "apply_unbeat_cue",
+      op: "beat_to_unbeat",
+      beatId: b.id,
+    },
+    {
+      markCuesDirty: true,
+      afterSelect: (res) => {
+        const createdId = String(res.editResult?.unbeatId ?? res.editResult?.id ?? "");
+        return createdId ? { kind: "unbeat", id: createdId } : { kind: "none" };
+      },
+    },
+  );
+}
+
+function placeUnbeatAt(timeSec: number, isLivePlaying = false) {
+  if (!isSongReadyForActions.value) return;
+  const clamped = Number(Math.min(durationSec.value, Math.max(0, timeSec)).toFixed(6));
+  const captureRadiusSec = computeUnbeatCaptureRadiusSec(view.value.msPerPx, isLivePlaying);
+  const id = `unbeat:${crypto.randomUUID()}`;
+  clearSnapState();
+  void commitOps(
+    {
+      op: "place_unbeat",
       id,
       timeSec: clamped,
-      captureRadiusSec,
-      removeUserBeats: true,
+      captureRadiusUs: Math.round(captureRadiusSec * 1_000_000),
     },
     {
       markCuesDirty: true,
@@ -2317,68 +3088,70 @@ function placeUnbeatAt(timeSec: number, isLivePlaying = false) {
   );
 }
 
-function placeSoundAt(timeSec: number) {
-  if (!isSongReadyForActions.value) return;
-  const clamped = Number(Math.min(durationSec.value, Math.max(0, timeSec)).toFixed(6));
-  const id = crypto.randomUUID();
-  clearSnapState();
-  void commitOps(
-    {
-      op: "upsert_sound",
-      sound: { id, timeSec: clamped, source: "user" },
-    },
-    {
-      markCuesDirty: true,
-      afterSelect: { kind: "sound", id },
-    },
-  );
-}
-
 function onToolbarCuePress(kind: "beat" | "unbeat" | "sound", event: MouseEvent) {
   if (!isSongReadyForActions.value) return;
   if (event.type === "pointerdown" && event.button !== 0) return;
   if (event.type === "click" && event.detail !== 0) return;
+  if (kind === "unbeat" && !playing.value && selectedBeat.value) {
+    convertSelectedBeatToUnbeat();
+    return;
+  }
   const sec = liveTapCursorSec(event.timeStamp);
   if (sec === null) return;
   if (kind === "beat") placeBeatAt(sec);
   else if (kind === "unbeat") placeUnbeatAt(sec, playing.value || Boolean(engine?.starting));
-  else placeSoundAt(sec);
+  else void runGuessSoundsAt(sec);
 }
 
-function applySnapCandidate(candidate: SnapCandidate) {
+async function applySnapCandidate(candidate: LandmarkSnapOption) {
   if (!isSongReadyForActions.value) return;
   const bound = snapState.value;
   const beat = selectedBeat.value;
+  const capturedSongId = loadedSongId.value;
+  const capturedEpoch = songEpoch;
   if (
     !bound ||
     !beat ||
-    bound.songId !== loadedSongId.value ||
+    !capturedSongId ||
+    bound.songId !== capturedSongId ||
     bound.beatId !== beat.id ||
     Math.abs(bound.beatTimeSec - beat.timeSec) > 1e-6
   ) {
     return;
   }
   clearSnapState();
-  void commitOps(
-    {
-      op: "snap_beat",
+  snappingBar.value = true;
+  error.value = "";
+  try {
+    const res = await snapSongBar(capturedSongId, {
+      kind: "beat",
       id: beat.id,
-      timeSec: candidate.targetSec,
-      snapEventId: candidate.eventId,
-      snapFamily: candidate.family,
-      snapRole: candidate.role,
-      source: "user",
-    },
-    {
-      markCuesDirty: true,
-      afterSelect: { kind: "beat", id: beat.id },
-    },
-  );
+      candidate,
+    });
+    if (
+      disposed ||
+      capturedEpoch !== songEpoch ||
+      selectedSongId.value !== capturedSongId ||
+      loadedSongId.value !== capturedSongId
+    ) {
+      return;
+    }
+    applyPayload(res, { checkLocalInvalidation: true });
+    cuesDirty.value = true;
+    selection.value = { kind: "beat", id: beat.id };
+  } catch (cause) {
+    if (!disposed && capturedEpoch === songEpoch) reportError(cause);
+  } finally {
+    if (capturedEpoch === songEpoch) snappingBar.value = false;
+  }
 }
 
 function nudgeSelection(deltaMs: number) {
   if (!isSongReadyForActions.value) return;
   const deltaSec = deltaMs / 1000;
+  const deltaUs = Math.round(deltaMs * 1000);
+  const maxDurUs = Math.round(durationSec.value * 1_000_000);
+
   if (selectedBeat.value) {
     const b = selectedBeat.value;
     const nextSec = Math.min(
@@ -2397,13 +3170,47 @@ function nudgeSelection(deltaMs: number) {
     scheduleEntityNudge("unbeat", u.id, nextSec);
     return;
   }
+  if (selectedBoundary.value) {
+    const bnd = selectedBoundary.value;
+    const nextSec = Math.min(
+      durationSec.value - 0.05,
+      Math.max(0.05, Number((bnd.timeSec + deltaSec).toFixed(6))),
+    );
+    void commitOps(
+      { op: "move_boundary", boundaryId: bnd.id, timeSec: nextSec },
+      { markCuesDirty: true, afterSelect: { kind: "boundary", id: bnd.id } },
+    );
+    return;
+  }
   if (selectedSound.value) {
     const s = selectedSound.value;
-    const nextSec = Math.min(
-      durationSec.value,
-      Math.max(0, Number((s.timeSec + deltaSec).toFixed(9))),
-    );
-    scheduleEntityNudge("sound", s.id, nextSec);
+    if (s.source === "import") {
+      const nextSec = Math.min(
+        durationSec.value,
+        Math.max(0, Number((s.timeSec + deltaSec).toFixed(9))),
+      );
+      scheduleEntityNudge("sound", s.id, nextSec);
+      return;
+    }
+    const bar = selectedSoundBarFocus.value;
+    if (bar === "start") {
+      const nextStart = Math.min(s.endUs - 5_000, Math.max(0, s.startUs + deltaUs));
+      void handleRefitAcceptedSoundSpan(s.id, nextStart, s.endUs, "start");
+    } else {
+      const nextEnd = Math.min(maxDurUs, Math.max(s.startUs + 5_000, s.endUs + deltaUs));
+      void handleRefitAcceptedSoundSpan(s.id, s.startUs, nextEnd, "end");
+    }
+    return;
+  }
+  if (stageSoundPreview.value) {
+    const p = stageSoundPreview.value;
+    if (p.activeBar === "start") {
+      const nextStart = Math.min(p.endUs - 5_000, Math.max(0, p.startUs + deltaUs));
+      void handleRefitCandidateSpan(nextStart, p.endUs, "start");
+    } else {
+      const nextEnd = Math.min(maxDurUs, Math.max(p.startUs + 5_000, p.endUs + deltaUs));
+      void handleRefitCandidateSpan(p.startUs, nextEnd, "end");
+    }
     return;
   }
   if (!playing.value) {
@@ -2433,10 +3240,8 @@ function nudgeSelectionFrames(deltaFrames: number) {
     return;
   }
   if (selectedSound.value) {
-    const s = selectedSound.value;
-    const nextFrame = Math.min(maxFrames, Math.max(0, Math.round(s.timeSec * sr) + deltaFrames));
-    const nextTimeSec = Math.min(durationSec.value, Math.max(0, nextFrame / sr));
-    scheduleEntityNudge("sound", s.id, nextTimeSec);
+    const deltaMs = (deltaFrames * 1000) / sr;
+    nudgeSelection(deltaMs);
     return;
   }
   if (!playing.value) {
@@ -2468,6 +3273,12 @@ function deleteSelectedEntity() {
     queuedEntityNudges.delete(key);
     selection.value = { kind: "none" };
     void commitOps({ op: "remove_unbeat", id }, { markCuesDirty: true });
+    return;
+  }
+  if (selectedBoundary.value) {
+    const id = selectedBoundary.value.id;
+    selection.value = { kind: "none" };
+    void commitOps({ op: "remove_boundary", boundaryId: id }, { markCuesDirty: true });
     return;
   }
   if (selectedSound.value) {
@@ -2533,7 +3344,7 @@ function toggleFreeSelection() {
   );
 }
 
-function setSegmentRegime(seg: Segment, regime: SegmentRegime) {
+function setSegmentRegime(seg: TempoSegmentView, regime: SegmentRegime) {
   if (seg.regime === regime) return;
   void commitOps(
     {
@@ -2556,6 +3367,13 @@ function onSelectSegmentFromStrip(segmentId: string, jumpToStart: boolean) {
     seek(seg.t0 * 1000);
     bringIntoView(seg.t0 * 1000);
   }
+}
+
+function onSelectBoundaryFromStrip(boundaryId: string) {
+  if (!isSongReadyForActions.value) return;
+  clearSnapState();
+  activeRange.value = null;
+  selection.value = { kind: "boundary", id: boundaryId };
 }
 
 function onToggleSegmentKeep(segmentId: string, kept: boolean) {
@@ -2586,7 +3404,7 @@ function splitActiveSegment() {
   const seg = findSegmentAtTime(segments.value, sec);
   if (!seg || sec <= seg.t0 + 0.05 || sec >= seg.t1 - 0.05) return;
   clearSnapState();
-  const newSegmentId = crypto.randomUUID();
+  const newSegmentId = `segment:${crypto.randomUUID()}`;
   void commitOps(
     {
       op: "split_segment",
@@ -2604,6 +3422,21 @@ function splitActiveSegment() {
 
 function mergeSelectedSegment(direction: "prev" | "next" = "next") {
   if (!isSongReadyForActions.value) return;
+  if (selectedBoundary.value) {
+    const bId = selectedBoundary.value.id;
+    clearSnapState();
+    void commitOps(
+      { op: "remove_boundary", boundaryId: bId },
+      {
+        markCuesDirty: true,
+        afterSelect: (res) => {
+          const mId = String(res.editResult?.mergedSegmentId ?? "");
+          return mId ? { kind: "segment", id: mId } : { kind: "none" };
+        },
+      },
+    );
+    return;
+  }
   const seg = selectedSegment.value;
   if (!seg || segments.value.length < 2) return;
   const idx = segments.value.findIndex((s) => s.id === seg.id);
@@ -2629,7 +3462,10 @@ function mergeSelectedSegment(direction: "prev" | "next" = "next") {
     },
     {
       markCuesDirty: true,
-      afterSelect: { kind: "segment", id: left.id },
+      afterSelect: (res) => {
+        const mId = String(res.editResult?.mergedSegmentId ?? "");
+        return mId ? { kind: "segment", id: mId } : { kind: "none" };
+      },
     },
   );
 }
@@ -2668,14 +3504,11 @@ function promoteRangeToSegment() {
   const r = activeRange.value;
   if (!r) return;
   clearSnapState();
-  const idA = crypto.randomUUID();
-  const idB = crypto.randomUUID();
   void commitOps(
     {
       op: "promote_range_to_segments",
       t0: r.t0,
       t1: r.t1,
-      newSegmentIds: [idA, idB],
       source: "user",
     },
     { markCuesDirty: true },
@@ -2683,10 +3516,10 @@ function promoteRangeToSegment() {
 }
 
 // Inbox navigation (`J` / `⇧J`)
-function focusInboxSpan(span: Span) {
+function focusInboxSpan(span: InboxSpan) {
   if (!isSongReadyForActions.value) return;
   clearSnapState();
-  const range: Range = { t0: span.t0, t1: span.t1 };
+  const range: TimeSpan = { t0: span.t0, t1: span.t1 };
   activeRange.value = range;
   selection.value = { kind: "range", t0: range.t0, t1: range.t1 };
   loopRegion.value = { startMs: span.t0 * 1000, endMs: span.t1 * 1000 };
@@ -2751,7 +3584,7 @@ async function triggerRecompute() {
   recomputing.value = true;
   error.value = "";
   try {
-    const scope: Range | "song" =
+    const scope: TimeSpan | "song" =
       activeRange.value && activeRange.value.t1 > activeRange.value.t0
         ? { t0: activeRange.value.t0, t1: activeRange.value.t1 }
         : "song";
@@ -3063,6 +3896,7 @@ function handleKeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
       (event.target as HTMLElement | null)?.blur();
       folderMenuOpen.value = false;
+      corpusMenuOpen.value = false;
     }
     return;
   }
@@ -3088,19 +3922,44 @@ function handleKeydown(event: KeyboardEvent) {
 
   if (event.altKey) return;
 
-  if (event.repeat && (singleShotKeys.has(lower) || /^[1-4]$/.test(key))) {
+  if (event.repeat && (singleShotKeys.has(lower) || /^[1-9]$/.test(key))) {
     event.preventDefault();
     return;
   }
 
-  if (key === "Tab" && activeOffer.value && isSongReadyForActions.value) {
-    event.preventDefault();
-    if (event.shiftKey) {
-      void handleRejectOffer();
-    } else if (activeOffer.value.status === "valid") {
-      void handleAcceptOffer();
+  // Enter: accept active Sound Guess version OR confirm/clamp selected Beat!
+  if (key === "Enter" && !isNativeActivationTarget(event.target) && isSongReadyForActions.value) {
+    if (activeSoundVersion.value?.actionable) {
+      event.preventDefault();
+      handleAcceptActiveSoundVersion();
+      return;
     }
-    return;
+    if (selection.value.kind === "beat" && selectedBeat.value) {
+      event.preventDefault();
+      setBeatIntent(selectedBeat.value.id, "clamp");
+      return;
+    }
+  }
+
+  if (key === "Tab" && isSongReadyForActions.value) {
+    if (activeSoundVersion.value && !activeOffer.value) {
+      event.preventDefault();
+      if (event.shiftKey) {
+        handlePeelActiveVersion();
+      } else if (activeSoundVersion.value.actionable) {
+        handleAcceptActiveSoundVersion();
+      }
+      return;
+    }
+    if (activeOffer.value) {
+      event.preventDefault();
+      if (event.shiftKey) {
+        void handleRejectOffer();
+      } else if (activeOffer.value.status === "valid") {
+        void handleAcceptOffer();
+      }
+      return;
+    }
   }
 
   if (key === " ") {
@@ -3110,17 +3969,24 @@ function handleKeydown(event: KeyboardEvent) {
     return;
   }
 
-  if (
-    /^[1-4]$/.test(key) &&
-    isSongReadyForActions.value &&
-    selection.value.kind === "beat" &&
-    snapCandidates.value.length > 0
-  ) {
-    const candidate = snapCandidates.value[Number(key) - 1];
-    if (candidate) {
-      event.preventDefault();
-      applySnapCandidate(candidate);
-      return;
+  // Number keys 1..9: Snap beat when beat selected, else switch Sound Guess candidate Version 1..K!
+  if (/^[1-9]$/.test(key) && isSongReadyForActions.value) {
+    const numIdx = Number(key) - 1;
+    if (selection.value.kind === "beat" && snapCandidates.value.length > 0 && numIdx < 4) {
+      const candidate = snapCandidates.value[numIdx];
+      if (candidate) {
+        event.preventDefault();
+        void applySnapCandidate(candidate);
+        return;
+      }
+    }
+    if (activeSoundVersions.value.length > 0 && numIdx < activeSoundVersions.value.length) {
+      const ver = activeSoundVersions.value[numIdx];
+      if (ver) {
+        event.preventDefault();
+        selectSoundVersion(ver, true);
+        return;
+      }
     }
   }
 
@@ -3128,13 +3994,22 @@ function handleKeydown(event: KeyboardEvent) {
 
   const actions: Record<string, () => void> = {
     Escape: () => {
-      if (folderMenuOpen.value || exportMenuOpen.value) {
+      if (folderMenuOpen.value || exportMenuOpen.value || corpusMenuOpen.value) {
         folderMenuOpen.value = false;
         exportMenuOpen.value = false;
+        corpusMenuOpen.value = false;
         return;
       }
       if (stageRef.value?.cancelDrag()) return;
       clearSnapState();
+      if (guessPointerMode.value) {
+        guessPointerMode.value = false;
+        return;
+      }
+      if (activeSoundProposal.value) {
+        void handleDismissSoundGuess();
+        return;
+      }
       if (activeRange.value) {
         activeRange.value = null;
         selection.value = { kind: "none" };
@@ -3158,12 +4033,25 @@ function handleKeydown(event: KeyboardEvent) {
       if (sec !== null) placeBeatAt(sec);
     },
     u: () => {
+      if (!playing.value && selectedBeat.value) {
+        convertSelectedBeatToUnbeat();
+        return;
+      }
       const sec = liveTapCursorSec(event.timeStamp);
       if (sec !== null) placeUnbeatAt(sec, playing.value || Boolean(engine?.starting));
     },
     n: () => {
       const sec = liveTapCursorSec(event.timeStamp);
-      if (sec !== null) placeSoundAt(sec);
+      if (sec === null) return;
+      if (event.shiftKey) {
+        const id = `sound:${crypto.randomUUID()}`;
+        void commitOps(
+          { op: "place_sound", id, timeSec: sec, label: "Sound cue" },
+          { markCuesDirty: true, afterSelect: { kind: "sound", id, bar: "start" } },
+        );
+      } else {
+        void runGuessSoundsAt(sec);
+      }
     },
     r: () => {
       if (isSongReadyForActions.value) toggleFreeSelection();
@@ -3172,7 +4060,12 @@ function handleKeydown(event: KeyboardEvent) {
       if (isSongReadyForActions.value) toggleKeepSelection();
     },
     s: () => {
-      if (isSongReadyForActions.value) splitActiveSegment();
+      if (!isSongReadyForActions.value) return;
+      if (event.shiftKey) {
+        splitActiveSegment();
+      } else if (activeSnapTarget.value) {
+        void triggerUnifiedSnap();
+      }
     },
     m: () => {
       if (isSongReadyForActions.value) mergeSelectedSegment("next");
@@ -3224,9 +4117,13 @@ onBeforeUnmount(() => {
   songOpenAbort?.abort();
   snapsAbort?.abort();
   recomputeAbort?.abort();
+  soundGuessAbort?.abort();
+  corpusAbort?.abort();
   auditionAbort?.abort();
+  soundAuditionPlayer.clear();
   clearAuditionSongMemory();
   clearTimeout(snapDebounceTimer);
+  clearTimeout(corpusSearchTimer);
   clearTimeout(transportTimer);
   window.removeEventListener("keydown", handleKeydown);
   window.removeEventListener("keyup", handleKeyup);
@@ -3269,6 +4166,76 @@ onBeforeUnmount(() => {
           >
             Import
           </button>
+
+          <div class="tempo-popover-anchor">
+            <button
+              type="button"
+              class="tool-button"
+              :aria-expanded="corpusMenuOpen"
+              :aria-pressed="corpusMenuOpen"
+              title="Browse and import tracks from Hard Songs and ordinary osu! corpora without copying audio"
+              @click="toggleCorpusMenu"
+            >
+              Corpus…
+            </button>
+            <div
+              v-if="corpusMenuOpen"
+              class="tempo-popover tempo-corpus-popover"
+              role="dialog"
+              aria-label="Search song corpus"
+            >
+              <div class="tempo-corpus-head">
+                <input
+                  v-model="corpusQuery"
+                  type="search"
+                  placeholder="Search title, artist, or mapper…"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Search corpus tracks"
+                  @input="scheduleCorpusSearch(false)"
+                />
+                <fieldset class="segmented tempo-corpus-sources" aria-label="Corpus source">
+                  <button
+                    v-for="src in corpusSources"
+                    :key="src.id"
+                    type="button"
+                    :aria-pressed="corpusSource === src.id"
+                    @click="
+                      corpusSource = src.id;
+                      scheduleCorpusSearch(true);
+                    "
+                  >
+                    {{ src.label }}
+                  </button>
+                </fieldset>
+              </div>
+              <div class="tempo-corpus-meta">
+                <span>
+                  {{
+                    corpusLoading
+                      ? "Indexing corpus…"
+                      : `${corpusTotalMatched.toLocaleString()} matches (${corpusTotalIndexed.toLocaleString()} tracks)`
+                  }}
+                </span>
+              </div>
+              <div v-if="corpusItems.length > 0" class="tempo-corpus-list" role="listbox">
+                <button
+                  v-for="item in corpusItems"
+                  :key="`${item.source}-${item.displayTitle}-${item.creator}`"
+                  type="button"
+                  class="tempo-corpus-row"
+                  @click="handleImportCorpusItem(item)"
+                >
+                  <span class="tempo-corpus-title">{{ item.displayTitle }}</span>
+                  <span class="tempo-corpus-badge">{{ item.sourceLabel }}</span>
+                </button>
+              </div>
+              <p v-else class="tempo-pane-empty">
+                {{ corpusLoading ? "Scanning corpus folders…" : "No matching tracks found." }}
+              </p>
+            </div>
+          </div>
+
           <div class="tempo-popover-anchor">
             <button
               type="button"
@@ -3279,6 +4246,7 @@ onBeforeUnmount(() => {
               @click="
                 folderMenuOpen = !folderMenuOpen;
                 exportMenuOpen = false;
+                corpusMenuOpen = false;
               "
             >
               Folder…
@@ -3317,6 +4285,7 @@ onBeforeUnmount(() => {
               </div>
             </form>
           </div>
+
           <div class="tempo-popover-anchor">
             <button
               type="button"
@@ -3328,6 +4297,7 @@ onBeforeUnmount(() => {
               @click="
                 exportMenuOpen = !exportMenuOpen;
                 folderMenuOpen = false;
+                corpusMenuOpen = false;
               "
             >
               Export
@@ -3380,7 +4350,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             :aria-pressed="subMode === 'edit'"
-            title="Edit beats, segments, and cues"
+            title="Edit beats, segments, and sound layers"
             @click="subMode = 'edit'"
           >
             Edit
@@ -3448,7 +4418,7 @@ onBeforeUnmount(() => {
           />
         </fieldset>
 
-        <fieldset class="segmented" aria-label="Playback rate">
+        <fieldset class="segmented tempo-rate-segmented" aria-label="Playback rate">
           <button
             v-for="r in playbackRates"
             :key="r"
@@ -3606,8 +4576,9 @@ onBeforeUnmount(() => {
             <p class="section-kicker">Tempo Workspace</p>
             <h1>Map song tempo by ear and cue</h1>
             <p>
-              Open a folder of audio tracks or import songs directly. Beats, unbeat cues, segments,
-              and traces save automatically in <span class="data">.ensomi-tempo/</span>.
+              Open a folder of audio tracks, browse the local song corpus, or import audio directly.
+              Beats, sound layers, segments, and traces save automatically in
+              <span class="data">.ensomi-tempo/</span>.
             </p>
             <form class="tempo-onboarding-form" @submit.prevent="handleOpenFolder">
               <label class="field-stack">
@@ -3627,6 +4598,14 @@ onBeforeUnmount(() => {
                   :disabled="!folderPathInput.trim() || loadingWorkspace"
                 >
                   Open Folder
+                </button>
+                <button
+                  type="button"
+                  class="tool-button"
+                  :disabled="loadingWorkspace"
+                  @click="toggleCorpusMenu"
+                >
+                  Browse Corpus…
                 </button>
                 <button
                   type="button"
@@ -3655,7 +4634,7 @@ onBeforeUnmount(() => {
               </div>
 
               <template v-if="subMode === 'edit'">
-                <fieldset class="toolbar-group" aria-label="Cues and locks">
+                <fieldset class="toolbar-group" aria-label="Cues, sound guessing, and locks">
                   <button
                     type="button"
                     class="tool-button"
@@ -3672,7 +4651,7 @@ onBeforeUnmount(() => {
                     class="tool-button"
                     :disabled="!isSongReadyForActions"
                     aria-keyshortcuts="U"
-                    title="Mark standalone unbeat cue (U)"
+                    title="Mark unbeat cue or convert selected beat (U)"
                     @pointerdown="onToolbarCuePress('unbeat', $event)"
                     @click="onToolbarCuePress('unbeat', $event)"
                   >
@@ -3681,13 +4660,33 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     class="tool-button"
-                    :disabled="!isSongReadyForActions"
+                    :disabled="!isSongReadyForActions || guessingSound"
                     aria-keyshortcuts="N"
-                    title="Mark heard sound anchor (N)"
+                    title="Guess sound layer at cursor (N) or Shift+N to place manual marker"
                     @pointerdown="onToolbarCuePress('sound', $event)"
                     @click="onToolbarCuePress('sound', $event)"
                   >
                     Sound <kbd>N</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    class="tool-button"
+                    :disabled="!isSongReadyForActions"
+                    :aria-pressed="guessPointerMode"
+                    title="Toggle click-on-stage Sound-Source Guessing mode"
+                    @click="guessPointerMode = !guessPointerMode"
+                  >
+                    Guess
+                  </button>
+                  <button
+                    type="button"
+                    class="tool-button"
+                    :disabled="!isSongReadyForActions || !activeSnapTarget || snappingBar"
+                    aria-keyshortcuts="S"
+                    :title="activeSnapTarget?.label ?? 'Select a Sound bar, Boundary, or Beat to Snap (S)'"
+                    @click="triggerUnifiedSnap"
+                  >
+                    Snap <kbd>S</kbd>
                   </button>
                   <button
                     type="button"
@@ -3820,6 +4819,105 @@ onBeforeUnmount(() => {
               </template>
             </div>
 
+            <!-- Compact Sound Guess Bar (#2) -->
+            <section
+              v-if="activeSoundProposal && activeSoundVersion"
+              class="tempo-sound-bar"
+              aria-label="Sound layer candidates"
+            >
+              <div class="tempo-sound-versions" role="tablist" aria-label="Candidate versions">
+                <button
+                  v-for="(ver, idx) in activeSoundVersions"
+                  :key="ver.versionIndex"
+                  type="button"
+                  role="tab"
+                  class="tempo-version-pill"
+                  :class="{ 'is-active': ver.groupId === activeSoundVersion.groupId }"
+                  :aria-selected="ver.groupId === activeSoundVersion.groupId"
+                  :title="`${ver.label} · ${SOUND_VERSION_KIND_LABELS[ver.kind]} (${Math.round(ver.confidence * 100)}%)`"
+                  @click="selectSoundVersion(ver, true)"
+                >
+                  <kbd>{{ idx + 1 }}</kbd>
+                  <span class="tempo-version-pill-text">{{ ver.label }}</span>
+                </button>
+              </div>
+
+              <div class="tempo-sound-bar-controls">
+                <fieldset class="segmented" aria-label="Sound audition mode">
+                  <button
+                    v-for="m in SOUND_AUDITION_OPTIONS"
+                    :key="m.id"
+                    type="button"
+                    :aria-pressed="soundAuditionMode === m.id"
+                    :title="m.title"
+                    @click="setSoundAuditionModeAndPlay(m.id)"
+                  >
+                    {{ m.label }}
+                  </button>
+                </fieldset>
+
+                <button
+                  type="button"
+                  class="tool-button"
+                  title="Replay active candidate layer"
+                  @click="playActiveSoundCandidate()"
+                >
+                  Replay
+                </button>
+
+                <button
+                  type="button"
+                  class="tool-button"
+                  :disabled="guessingSound"
+                  title="Peel away this layer and re-guess quieter underlying layers (⇧Tab)"
+                  @click="handlePeelActiveVersion"
+                >
+                  Peel / Not This
+                </button>
+
+                <button
+                  v-if="peeledCandidateIds.length > 0"
+                  type="button"
+                  class="tool-button"
+                  :disabled="guessingSound"
+                  title="Reset peeled layer exclusions"
+                  @click="handleResetPeeled"
+                >
+                  Reset Peel ({{ peeledCandidateIds.length }})
+                </button>
+
+                <button
+                  v-if="activeSoundVersion.canSplitSublayers"
+                  type="button"
+                  class="tool-button"
+                  :disabled="guessingSound"
+                  title="Split this sound candidate into finer sub-voices"
+                  @click="handleSplitSublayers"
+                >
+                  Split Layers
+                </button>
+
+                <button
+                  type="button"
+                  class="tool-button tool-button--primary"
+                  :disabled="!activeSoundVersion.actionable || updatingEdit"
+                  title="Accept sound layer (Enter / Tab)"
+                  @click="handleAcceptActiveSoundVersion"
+                >
+                  Accept <kbd>↵</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  class="tool-button"
+                  title="Dismiss sound guess (Esc)"
+                  @click="handleDismissSoundGuess"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </section>
+
             <p v-if="error" class="notice-bar notice-bar--error" role="alert">
               <span class="health-dot" aria-hidden="true"></span>
               <span class="notice-bar-text">{{ error }}</span>
@@ -3842,14 +4940,17 @@ onBeforeUnmount(() => {
             v-if="sessionPayload && durationSec > 0"
             :duration-sec="durationSec"
             :segments="segments"
+            :boundaries="boundaries"
             :spans="spans"
             :inbox-spans="inboxSpans"
             :selected-segment-id="selectedSegmentId"
+            :selected-boundary-id="selection.kind === 'boundary' ? selection.id : null"
             :active-range="activeRange"
             :view="view"
             :stage-width-px="stageWidth"
             :playhead-ms="playheadMs"
             @select-segment="onSelectSegmentFromStrip"
+            @select-boundary="onSelectBoundaryFromStrip"
             @toggle-segment-keep="onToggleSegmentKeep"
             @move-boundary="onMoveSegmentBoundary"
             @update:view="setView"
@@ -3864,13 +4965,16 @@ onBeforeUnmount(() => {
             :bounds="bounds"
             :view="view"
             :visual-mode="visualMode"
+            :guess-pointer-mode="guessPointerMode"
             :segments="segments"
+            :boundaries="boundaries"
             :spans="spans"
             :beats="beats"
             :unbeats="unbeats"
             :sounds="sounds"
             :grid-fit="gridFit"
             :selection="selection"
+            :active-sound-preview="stageSoundPreview"
             :active-range="activeRange"
             :snap-candidates="snapCandidates"
             :offer-preview="offerPreview"
@@ -3887,6 +4991,10 @@ onBeforeUnmount(() => {
             @range-select="handleRangeSelect"
             @place-beat="placeBeatAt"
             @place-unbeat="(sec) => placeUnbeatAt(sec, false)"
+            @guess-sound="(sec) => runGuessSoundsAt(sec)"
+            @focus-candidate-bar="(bar) => (candidateBarFocus = bar)"
+            @refit-candidate-span="handleRefitCandidateSpan"
+            @refit-sound-span="handleRefitAcceptedSoundSpan"
             @apply-snap="applySnapCandidate"
             @seek="seek"
             @locate="onLocate"
@@ -3899,6 +5007,162 @@ onBeforeUnmount(() => {
 
       <template #right>
         <div class="tempo-right-pane">
+          <!-- Interactive Sound Guess Inspector (#2) -->
+          <PanelSection
+            v-if="activeSoundProposal && activeSoundVersion"
+            id="tempo-sound-guess"
+            title="Sound Layer Guess"
+            :collapsible="false"
+          >
+            <template #meta>{{ activeSoundVersions.length }}</template>
+            <div class="tempo-sound-inspector">
+              <div class="prop-row">
+                <span>Layer</span>
+                <span>{{ activeSoundVersion.label }}</span>
+              </div>
+              <div class="prop-row">
+                <span>Type</span>
+                <span>
+                  {{ SOUND_VERSION_KIND_LABELS[activeSoundVersion.kind] }} ·
+                  {{ Math.round(activeSoundVersion.confidence * 100) }}%
+                </span>
+              </div>
+
+              <div class="tempo-inspector-group">
+                <span class="toolbar-label">Active bar handle (drag on stage or press S to Snap)</span>
+                <fieldset class="segmented tempo-full-segmented" aria-label="Candidate bar focus">
+                  <button
+                    type="button"
+                    :aria-pressed="candidateBarFocus === 'start'"
+                    @click="candidateBarFocus = 'start'"
+                  >
+                    Start · {{ formatSourceTime((stageSoundPreview?.startUs ?? activeSoundVersion.startUs) / 1000, 3) }}
+                  </button>
+                  <button
+                    type="button"
+                    :aria-pressed="candidateBarFocus === 'end'"
+                    @click="candidateBarFocus = 'end'"
+                  >
+                    End · {{ formatSourceTime((stageSoundPreview?.endUs ?? activeSoundVersion.endUs) / 1000, 3) }}
+                  </button>
+                </fieldset>
+              </div>
+
+              <div class="tempo-inspector-group">
+                <span class="toolbar-label">Audition isolated layer</span>
+                <div class="tempo-action-grid">
+                  <fieldset class="segmented" aria-label="Inspector sound audition mode">
+                    <button
+                      v-for="m in SOUND_AUDITION_OPTIONS"
+                      :key="m.id"
+                      type="button"
+                      :aria-pressed="soundAuditionMode === m.id"
+                      @click="setSoundAuditionModeAndPlay(m.id)"
+                    >
+                      {{ m.label }}
+                    </button>
+                  </fieldset>
+                  <button
+                    type="button"
+                    class="tool-button"
+                    aria-keyshortcuts="S"
+                    :disabled="snappingBar"
+                    @click="triggerUnifiedSnap"
+                  >
+                    Snap {{ candidateBarFocus }} <kbd>S</kbd>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Multi-voice Chord Split controls -->
+              <div
+                v-if="activeSoundVersion.items.length > 1"
+                class="tempo-inspector-group"
+              >
+                <span class="toolbar-label">Voices ({{ activeSoundVersion.items.length }})</span>
+                <div class="tempo-voice-list">
+                  <div
+                    v-for="(voice, vIdx) in activeSoundVersion.items"
+                    :key="`${voice.label}-${vIdx}`"
+                    class="tempo-voice-row"
+                    :class="{ 'is-focused': activeSoundVoiceOfferId === voice.offerId }"
+                  >
+                    <input
+                      type="checkbox"
+                      :checked="checkedVoiceOfferIds.has(voice.offerId)"
+                      :disabled="!voice.actionable"
+                      :aria-label="`Select ${voice.label}`"
+                      @change="toggleVoiceChecked(voice.offerId)"
+                    />
+                    <button
+                      type="button"
+                      class="tempo-voice-btn"
+                      @click="selectSoundVoiceItem(voice, true)"
+                    >
+                      <span class="tempo-voice-label">{{ voice.label }}</span>
+                      <span class="tempo-voice-span">
+                        {{ formatSecSpan(voice.startSec, voice.endSec, 2) }}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div class="tempo-action-grid">
+                  <button
+                    type="button"
+                    class="tool-button tool-button--primary"
+                    :disabled="!activeSoundVersion.canBatchAccept || updatingEdit"
+                    @click="handleAcceptSoundOffers(activeSoundVersion.includedOfferIds)"
+                  >
+                    Accept All Voices
+                  </button>
+                  <button
+                    type="button"
+                    class="tool-button"
+                    :disabled="checkedVoiceOfferIds.size === 0 || updatingEdit"
+                    @click="
+                      handleAcceptSoundOffers(
+                        activeSoundVersion.items
+                          .filter((it) => checkedVoiceOfferIds.has(it.offerId) && it.actionable)
+                          .map((it) => it.offerId),
+                      )
+                    "
+                  >
+                    Accept Selected ({{ checkedVoiceOfferIds.size }})
+                  </button>
+                </div>
+              </div>
+
+              <div class="tempo-action-grid">
+                <button
+                  type="button"
+                  class="tool-button"
+                  :disabled="guessingSound"
+                  @click="handlePeelActiveVersion"
+                >
+                  Peel / Not This
+                </button>
+                <button
+                  v-if="activeSoundVersion.canSplitSublayers"
+                  type="button"
+                  class="tool-button"
+                  :disabled="guessingSound"
+                  @click="handleSplitSublayers"
+                >
+                  Split Layers
+                </button>
+                <button
+                  v-if="activeSoundVersion.items.length === 1"
+                  type="button"
+                  class="tool-button tool-button--primary"
+                  :disabled="!activeSoundVersion.actionable || updatingEdit"
+                  @click="handleAcceptActiveSoundVersion"
+                >
+                  Accept <kbd>↵</kbd>
+                </button>
+              </div>
+            </div>
+          </PanelSection>
+
           <PanelSection
             v-if="displayOffers.length > 0"
             id="tempo-suggestions"
@@ -4022,14 +5286,30 @@ onBeforeUnmount(() => {
                   n {{ nearestSample(selectedBeat.timeSec * 1000, sourceSampleRate) }}
                 </span>
               </div>
+              <div class="prop-row">
+                <span>Intent</span>
+                <fieldset class="segmented" aria-label="Beat intent">
+                  <button
+                    type="button"
+                    :aria-pressed="selectedBeat.intent !== 'clamp'"
+                    title="Soft observation guide"
+                    @click="setBeatIntent(selectedBeat.id, 'observe')"
+                  >
+                    Observe
+                  </button>
+                  <button
+                    type="button"
+                    :aria-pressed="selectedBeat.intent === 'clamp'"
+                    title="Confirm hard clamp on this beat (Enter)"
+                    @click="setBeatIntent(selectedBeat.id, 'clamp')"
+                  >
+                    Clamp
+                  </button>
+                </fieldset>
+              </div>
               <div v-if="selectedBeat.snapRole" class="prop-row">
                 <span>Acoustic role</span>
-                <span>
-                  {{ SNAP_ROLE_LABELS[selectedBeat.snapRole] }}
-                  <template v-if="selectedBeat.snapFamily">
-                    · {{ SNAP_FAMILY_LABELS[selectedBeat.snapFamily] }}
-                  </template>
-                </span>
+                <span>{{ SNAP_ROLE_LABELS[selectedBeat.snapRole] }}</span>
               </div>
 
               <div class="tempo-inspector-group">
@@ -4067,6 +5347,24 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="tool-button"
+                  aria-keyshortcuts="S"
+                  title="Snap beat to nearest landmark (S)"
+                  @click="triggerUnifiedSnap"
+                >
+                  Snap <kbd>S</kbd>
+                </button>
+                <button
+                  type="button"
+                  class="tool-button"
+                  aria-keyshortcuts="U"
+                  title="Convert beat to unbeat cue (U)"
+                  @click="convertSelectedBeatToUnbeat"
+                >
+                  To Unbeat <kbd>U</kbd>
+                </button>
+                <button
+                  type="button"
+                  class="tool-button"
                   aria-keyshortcuts="X"
                   title="Loop ±500 ms around beat (X)"
                   @click="loopAroundEntity(selectedBeat.timeSec)"
@@ -4092,7 +5390,7 @@ onBeforeUnmount(() => {
                 <div v-if="snapCandidates.length > 0" class="tempo-snap-list">
                   <button
                     v-for="(cand, idx) in snapCandidates"
-                    :key="`${cand.role}-${cand.targetSec}-${idx}`"
+                    :key="`${cand.role}-${cand.atUs}-${idx}`"
                     type="button"
                     class="tempo-snap-row"
                     :aria-keyshortcuts="idx < 4 ? String(idx + 1) : undefined"
@@ -4145,10 +5443,55 @@ onBeforeUnmount(() => {
               </div>
             </template>
 
-            <template v-else-if="selection.kind === 'sound' && selectedSound">
+            <template v-else-if="selection.kind === 'boundary' && selectedBoundary">
               <div class="prop-row">
                 <span>Time</span>
-                <span class="data">{{ formatSourceTime(selectedSound.timeSec * 1000, 3) }}</span>
+                <span class="data">{{ formatSourceTime(selectedBoundary.timeSec * 1000, 3) }}</span>
+              </div>
+              <div class="tempo-inspector-group">
+                <span class="toolbar-label">Nudge boundary, ms</span>
+                <div class="segmented tempo-full-segmented">
+                  <button
+                    v-for="step in nudgeStepsMs"
+                    :key="step"
+                    type="button"
+                    @click="nudgeSelection(step)"
+                  >
+                    {{ step > 0 ? `+${step}` : `−${-step}` }}
+                  </button>
+                </div>
+              </div>
+              <div class="tempo-action-grid">
+                <button
+                  type="button"
+                  class="tool-button tool-button--primary"
+                  aria-keyshortcuts="S"
+                  @click="triggerUnifiedSnap"
+                >
+                  Snap boundary <kbd>S</kbd>
+                </button>
+                <button
+                  type="button"
+                  class="tool-button"
+                  aria-keyshortcuts="M"
+                  @click="mergeSelectedSegment('next')"
+                >
+                  Merge sections <kbd>M</kbd>
+                </button>
+              </div>
+            </template>
+
+            <template v-else-if="selection.kind === 'sound' && selectedSound">
+              <div class="prop-row">
+                <span>Sound</span>
+                <span>{{ selectedSound.label }}</span>
+              </div>
+              <div class="prop-row">
+                <span>Span</span>
+                <span class="data">
+                  {{ formatSourceTime(selectedSound.startSec * 1000, 3) }} –
+                  {{ formatSourceTime(selectedSound.endSec * 1000, 3) }}
+                </span>
               </div>
               <div class="prop-row">
                 <span>Grid offset</span>
@@ -4160,7 +5503,82 @@ onBeforeUnmount(() => {
                   }}
                 </span>
               </div>
+
+              <div class="tempo-inspector-group">
+                <span class="toolbar-label">Active bar handle (drag or press S)</span>
+                <fieldset class="segmented tempo-full-segmented" aria-label="Sound bar focus">
+                  <button
+                    type="button"
+                    :aria-pressed="selectedSoundBarFocus === 'start'"
+                    @click="selection = { kind: 'sound', id: selectedSound.id, bar: 'start' }"
+                  >
+                    Start bar
+                  </button>
+                  <button
+                    type="button"
+                    :aria-pressed="selectedSoundBarFocus === 'end'"
+                    @click="selection = { kind: 'sound', id: selectedSound.id, bar: 'end' }"
+                  >
+                    End bar
+                  </button>
+                </fieldset>
+              </div>
+
+              <div class="tempo-inspector-group">
+                <span class="toolbar-label">Nudge {{ selectedSoundBarFocus }} bar, ms</span>
+                <div class="segmented tempo-full-segmented">
+                  <button
+                    v-for="step in nudgeStepsMs"
+                    :key="step"
+                    type="button"
+                    @click="nudgeSelection(step)"
+                  >
+                    {{ step > 0 ? `+${step}` : `−${-step}` }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="selectedSound.source !== 'import'" class="tempo-inspector-group">
+                <span class="toolbar-label">Audition sound layer</span>
+                <div class="tempo-action-grid">
+                  <fieldset class="segmented" aria-label="Accepted sound audition">
+                    <button
+                      v-for="m in SOUND_AUDITION_OPTIONS"
+                      :key="m.id"
+                      type="button"
+                      :aria-pressed="soundAuditionMode === m.id"
+                      @click="setSoundAuditionModeAndPlay(m.id)"
+                    >
+                      {{ m.label }}
+                    </button>
+                  </fieldset>
+                  <button
+                    type="button"
+                    class="tool-button"
+                    @click="playActiveSoundCandidate()"
+                  >
+                    Replay
+                  </button>
+                </div>
+              </div>
+
               <div class="tempo-action-grid">
+                <button
+                  type="button"
+                  class="tool-button"
+                  aria-keyshortcuts="S"
+                  @click="triggerUnifiedSnap"
+                >
+                  Snap {{ selectedSoundBarFocus }} <kbd>S</kbd>
+                </button>
+                <button
+                  v-if="selectedSound.canSplitSublayers"
+                  type="button"
+                  class="tool-button"
+                  @click="handleSplitSublayers"
+                >
+                  Split Layers
+                </button>
                 <button
                   type="button"
                   class="tool-button"
@@ -4178,7 +5596,7 @@ onBeforeUnmount(() => {
                   Place beat here
                 </button>
                 <button
-                  v-if="selectedSound.source === 'user'"
+                  v-if="selectedSound.source !== 'import'"
                   type="button"
                   class="tool-button"
                   @click="deleteSelectedEntity"
@@ -4316,10 +5734,10 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="tool-button"
-                  aria-keyshortcuts="S"
+                  aria-keyshortcuts="Shift+S"
                   @click="splitActiveSegment"
                 >
-                  Split at cursor <kbd>S</kbd>
+                  Split at cursor <kbd>⇧S</kbd>
                 </button>
                 <button
                   type="button"
@@ -4342,7 +5760,8 @@ onBeforeUnmount(() => {
             </template>
 
             <p v-else class="tempo-pane-empty">
-              Select a beat, segment, or drag a range (<kbd>[</kbd> / <kbd>]</kbd>) to fine-tune.
+              Click the Sounds lane (or press <kbd>N</kbd>) to guess a sound layer, or select a
+              beat, boundary, or range (<kbd>[</kbd> / <kbd>]</kbd>).
             </p>
           </PanelSection>
         </div>
@@ -4424,6 +5843,78 @@ onBeforeUnmount(() => {
   width: 280px;
 }
 
+.tempo-corpus-popover {
+  width: min(420px, calc(100vw - 24px));
+  max-height: min(440px, calc(100vh - 64px));
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+.tempo-corpus-head {
+  display: grid;
+  gap: 6px;
+}
+
+.tempo-corpus-sources {
+  width: 100%;
+}
+
+.tempo-corpus-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--ink-muted);
+  font-size: var(--text-2xs);
+}
+
+.tempo-corpus-list {
+  min-height: 0;
+  max-height: 290px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+}
+
+.tempo-corpus-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--row-h);
+  padding: 0 6px;
+  color: var(--ink-secondary);
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.tempo-corpus-row:hover {
+  color: var(--ink);
+  background: var(--surface-3);
+}
+
+.tempo-corpus-title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink);
+  font-size: var(--text-xs);
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tempo-corpus-badge {
+  padding: 1px 5px;
+  border-radius: 3px;
+  color: var(--ink-secondary);
+  background: var(--surface-3);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .tempo-export-popover {
   min-width: 210px;
   gap: 2px;
@@ -4464,13 +5955,17 @@ onBeforeUnmount(() => {
   border: 0;
 }
 
+.tempo-rate-segmented button {
+  padding: 0 5px;
+}
+
 .tool-button--play.is-playing {
   color: oklch(100% 0 0);
   background: var(--success-fill);
 }
 
 .tempo-click-slider {
-  width: 52px;
+  width: 48px;
   min-height: var(--control-h-sm);
   margin: 0;
   padding: 0;
@@ -4482,12 +5977,76 @@ onBeforeUnmount(() => {
 }
 
 .tempo-counter .time-counter-sub {
-  min-width: 10ch;
+  min-width: 9.5ch;
 }
 
 .tempo-status {
   font-size: var(--text-xs);
   white-space: nowrap;
+}
+
+/* Compact inline Sound Guess Bar */
+.tempo-sound-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--seam);
+  background: var(--surface-1);
+}
+
+.tempo-sound-versions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tempo-version-pill {
+  display: inline-flex;
+  min-height: var(--control-h-sm);
+  max-width: 180px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  color: var(--ink-secondary);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--surface-2);
+  cursor: pointer;
+  font-size: var(--text-2xs);
+  font-weight: 600;
+}
+
+.tempo-version-pill.is-active {
+  color: var(--ink);
+  border-color: var(--warning);
+  background: oklch(78% 0.14 82 / 0.16);
+}
+
+.tempo-version-pill kbd {
+  padding: 0 3px;
+  color: var(--warning);
+  background: var(--field);
+  font-family: var(--font-data);
+  font-size: var(--text-2xs);
+}
+
+.tempo-version-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tempo-sound-bar-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
 }
 
 /* Left pane split cleanly so neither Songs nor Inbox starves the other */
@@ -4662,7 +6221,7 @@ onBeforeUnmount(() => {
 
 .tempo-song-identity {
   flex: 1 1 0;
-  min-width: 96px;
+  min-width: 84px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4721,8 +6280,66 @@ onBeforeUnmount(() => {
 /* Right pane contextual inspector */
 .tempo-right-pane {
   display: flex;
-  flex-direction: column;
+  height: 100%;
   min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.tempo-sound-inspector {
+  display: grid;
+  gap: 8px;
+}
+
+.tempo-voice-list {
+  display: grid;
+  border-top: 1px solid var(--line);
+}
+
+.tempo-voice-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.tempo-voice-row.is-focused {
+  background: var(--signal-soft);
+}
+
+.tempo-voice-btn {
+  display: flex;
+  min-width: 0;
+  min-height: var(--control-h-sm);
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 4px;
+  color: var(--ink);
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  font-size: var(--text-xs);
+  text-align: left;
+}
+
+.tempo-voice-label {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tempo-voice-span {
+  color: var(--ink-muted);
+  font-family: var(--font-data);
+  font-size: var(--text-2xs);
+  white-space: nowrap;
 }
 
 .tempo-offer-list {

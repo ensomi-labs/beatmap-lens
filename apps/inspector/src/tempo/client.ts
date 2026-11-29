@@ -1,17 +1,15 @@
 import type {
-  EditOp,
-  GridFitItem,
-  LayerLifecycleState,
-  OfferConflict,
-  PatchOffer,
-  Range,
-  RedLineProjection,
-  SerializedSessionState,
-  SnapCandidate,
-  Span,
-  SpanPriority,
-  TriggerLayer,
-  TriggerPolicy,
+  ConstraintIntent,
+  OfferLiveStatus,
+  OfferNodeLiveStatus,
+  SegmentKinematics,
+  SegmentRegime,
+  SignalLane,
+  SnapRole,
+  SoundCharacteristics,
+  SoundEndKind,
+  SoundFacet,
+  SpanPolicy,
 } from "ensomi";
 
 export const TEMPO_API_PREFIX = "/api/tempo";
@@ -31,6 +29,32 @@ export function getClientWorkspaceDir(): string | null {
 }
 
 export type AuditionFilter = "mix" | "percussive" | "harmonic" | "low" | "mid" | "high";
+export type SoundAuditionMode = "solo" | "residual" | "mix";
+export type SoundVersionKind =
+  | "single"
+  | "compound"
+  | "chord_split"
+  | "contrastive_span"
+  | "residual_complement";
+export type SpanPriority = "high" | "medium" | "low";
+export type TriggerLayer = SignalLane;
+export type CorpusSourceId = "hard-songs" | "mania-4k" | "std-taiko" | "custom";
+
+export interface TimeSpan {
+  t0: number;
+  t1: number;
+}
+
+export interface LayerLifecycleState {
+  inFlight: boolean;
+  generation: number;
+}
+
+export interface TriggerPolicy {
+  song_open: { mode: "auto" | "manual" };
+  micro_assist: { mode: "auto" | "manual" };
+  heavy_recompute: { mode: "auto" | "manual" };
+}
 
 export interface TempoSongSummary {
   songId: string;
@@ -50,6 +74,25 @@ export interface TempoSongSummary {
   updatedAtMs: number;
 }
 
+export interface CorpusTrackItem {
+  id: string;
+  title: string;
+  artist: string;
+  creator: string;
+  displayTitle: string;
+  audioPath: string;
+  source: CorpusSourceId;
+  sourceLabel: string;
+}
+
+export interface CorpusSearchResponse {
+  query: string;
+  source: string;
+  totalMatched: number;
+  totalIndexed: number;
+  items: CorpusTrackItem[];
+}
+
 export interface TempoWorkspaceResponse {
   schemaVersion: 1;
   workspaceDir: string | null;
@@ -65,45 +108,291 @@ export interface TempoUploadResponse extends TempoWorkspaceResponse {
   song?: TempoSongSummary;
 }
 
+export interface TempoAudioView {
+  songId: string;
+  audioHash: string;
+  sampleRate: number;
+  sampleCount: number;
+  durationSec: number;
+  durationUs: number;
+}
+
+export interface TempoBeatView {
+  id: string;
+  atUs: number;
+  timeSec: number;
+  source: "import" | "rule" | "user" | "offer";
+  intent?: ConstraintIntent;
+  boundTo?: {
+    soundId: string;
+    anchorRole: SnapRole;
+    anchorAtUs: number;
+  };
+  snapRole?: SnapRole;
+  revision: number;
+}
+
+export interface TempoUnbeatView {
+  id: string;
+  atUs: number;
+  timeSec: number;
+  source: "import" | "rule" | "user" | "offer";
+  intent?: ConstraintIntent;
+  revision: number;
+}
+
+export interface TempoSoundAnchorView {
+  role: SnapRole;
+  atUs: number;
+  timeSec: number;
+  confidence: number;
+}
+
+export interface TempoSoundView {
+  id: string;
+  startUs: number;
+  endUs: number;
+  startSec: number;
+  endSec: number;
+  timeSec: number;
+  endKind: SoundEndKind;
+  source: "import" | "rule" | "user" | "offer";
+  label: string;
+  kind: SoundVersionKind | "draft" | "manual";
+  anchors: TempoSoundAnchorView[];
+  characteristics?: SoundCharacteristics;
+  voiceGroupId?: string;
+  intents?: Partial<Record<SoundFacet, ConstraintIntent>>;
+  auditionCandidateId?: string;
+  canSplitSublayers: boolean;
+  revision: number;
+}
+
+export interface TempoBoundaryView {
+  id: string;
+  atUs: number;
+  timeSec: number;
+  leftSegmentId: string;
+  rightSegmentId: string;
+  source: "import" | "rule" | "user" | "offer";
+  intent?: ConstraintIntent;
+  revision: number;
+}
+
+export interface TempoSegmentView {
+  id: string;
+  startUs: number;
+  endUs: number;
+  t0: number;
+  t1: number;
+  regime: SegmentRegime;
+  kinematics: SegmentKinematics;
+  kept: boolean;
+  revision: number;
+}
+
+export interface TempoSpanView {
+  id: string;
+  segmentId: string;
+  startUs: number;
+  endUs: number;
+  t0: number;
+  t1: number;
+  kind: SpanPolicy;
+  policy: SpanPolicy;
+  kept: boolean;
+  revision: number;
+}
+
+export interface TempoPulseOfferView {
+  id: string;
+  proposalId?: string;
+  batchId: string;
+  status: "valid" | "stale";
+  liveStatus: OfferLiveStatus;
+  scopeKind: "local" | "cross_region";
+  writeScopes: Array<{ segmentId: string; t0: number; t1: number }>;
+  optionIndex?: number;
+  optionCount?: number;
+  title: string;
+  consequenceSummary: string;
+  advisoryNotes: string[];
+  conflicts: Array<{ message: string }>;
+  ops: {
+    upsertBeats: Array<{ id: string; timeSec: number; atUs: number; source: "offer" }>;
+    removeBeatIds: string[];
+  };
+}
+
+export interface TempoSoundVoiceItemView {
+  offerId: string;
+  soundId: string;
+  candidateId: string;
+  auditionCandidateId: string;
+  label: string;
+  startUs: number;
+  endUs: number;
+  startSec: number;
+  endSec: number;
+  endKind: SoundEndKind;
+  anchors: TempoSoundAnchorView[];
+  characteristics?: SoundCharacteristics;
+  canSplitSublayers: boolean;
+  status: OfferLiveStatus;
+  actionable: boolean;
+  accepted: boolean;
+}
+
+export interface TempoSoundVersionView {
+  groupId: string;
+  versionIndex: number;
+  label: string;
+  kind: SoundVersionKind;
+  confidence: number;
+  auditionCandidateId: string;
+  startUs: number;
+  endUs: number;
+  startSec: number;
+  endSec: number;
+  status: OfferNodeLiveStatus;
+  actionable: boolean;
+  canBatchAccept: boolean;
+  canSplitSublayers: boolean;
+  includedOfferIds: string[];
+  items: TempoSoundVoiceItemView[];
+}
+
+export interface TempoSoundProposalView {
+  proposalId: string;
+  clickUs: number;
+  windowStartUs: number;
+  windowEndUs: number;
+  rejectedCandidateIds: string[];
+  refineMode?: string;
+  versions: TempoSoundVersionView[];
+}
+
+export interface TempoSerializedState {
+  durationSec: number;
+  durationUs: number;
+  lastSeq: number;
+  ready: boolean;
+  audio: TempoAudioView | null;
+  segments: TempoSegmentView[];
+  boundaries: TempoBoundaryView[];
+  spans: TempoSpanView[];
+  beats: TempoBeatView[];
+  unbeats: TempoUnbeatView[];
+  sounds: TempoSoundView[];
+  offers: TempoPulseOfferView[];
+  soundProposal: TempoSoundProposalView | null;
+}
+
+export interface GridFitItem {
+  soundId: string;
+  status: "on_grid" | "subdivision" | "unexplained";
+  nearestDivisor: number | null;
+  slotTimeSec: number | null;
+  residualMs: number;
+}
+
+export interface InboxSpan {
+  id: string;
+  segmentId: string;
+  t0: number;
+  t1: number;
+  startUs: number;
+  endUs: number;
+  kind: "inbox";
+  priority: SpanPriority;
+  reason: string;
+}
+
+export interface RedLineProjection {
+  barPolicy: "barlines_not_inferred";
+  redLines: Array<{
+    timeMs: number;
+    beatLengthMs: number;
+    bpm: number;
+    meter: number;
+    kind?: "steady" | "free_pulse";
+  }>;
+  osuTimingPoints: string;
+}
+
+export interface LandmarkSnapOption {
+  id: string;
+  role: SnapRole;
+  atUs: number;
+  targetSec: number;
+  deltaMs: number;
+  confidence: number;
+  label: string;
+  soundId?: string;
+  spanEndUs?: number;
+}
+
+export type TempoEditCommand = Record<string, unknown>;
+
 export interface TempoSongSessionPayload {
   song: TempoSongSummary;
   songSummary: TempoSongSummary;
-  state: SerializedSessionState;
+  state: TempoSerializedState;
   gridFit: GridFitItem[];
-  inboxSpans: Span[];
+  inboxSpans: InboxSpan[];
   redLineProjection: RedLineProjection;
   layerStates: Record<TriggerLayer, LayerLifecycleState>;
   holdingOffers: boolean;
-  heldOffers: PatchOffer[];
+  heldOffers: TempoPulseOfferView[];
   canUndo: boolean;
   canRedo: boolean;
+  editResult?: Record<string, unknown>;
 }
 
 export interface TempoSuggestSnapsResponse {
   status: "ok" | "cancelled" | "superseded";
   songId: string | null;
   generation: number;
-  candidates: SnapCandidate[];
+  candidates: LandmarkSnapOption[];
+}
+
+export interface TempoSnapBarResponse extends TempoSongSessionPayload {
+  snapped: boolean;
+  atUs: number;
+  role?: SnapRole;
+}
+
+export interface TempoSoundRefitResponse extends TempoSongSessionPayload {
+  refit?: {
+    targetKind: "sound" | "candidate";
+    soundId?: string;
+    groupId?: string;
+    offerId?: string;
+    auditionCandidateId: string;
+    startUs: number;
+    endUs: number;
+  };
 }
 
 export interface TempoRecomputeResponse extends TempoSongSessionPayload {
   status: "applied" | "held" | "cancelled" | "superseded";
   generation: number;
-  offers: PatchOffer[];
-  suppressedOffers: PatchOffer[];
+  offers: TempoPulseOfferView[];
+  suppressedOffers: TempoPulseOfferView[];
 }
 
 export interface TempoHoldOffersResponse extends TempoSongSessionPayload {
   hold: boolean;
   flushed: boolean;
-  offers: PatchOffer[];
+  offers: TempoPulseOfferView[];
 }
 
 export interface TempoOfferActionResponse extends TempoSongSessionPayload {
   ok: boolean;
-  conflicts?: OfferConflict[];
-  offer?: PatchOffer;
-  supersededOfferIds?: string[];
+  conflicts?: Array<{ message: string }>;
+  acceptedOfferIds?: string[];
+  acceptedSoundIds?: string[];
+  rejectedOfferIds?: string[];
 }
 
 export interface TempoExportOsuResponse {
@@ -218,6 +507,22 @@ export function fetchWorkspace(options?: {
   });
 }
 
+export function searchCorpusTracks(options?: {
+  q?: string;
+  source?: string;
+  limit?: number;
+  signal?: AbortSignal;
+}): Promise<CorpusSearchResponse> {
+  const params = new URLSearchParams();
+  if (options?.q) params.set("q", options.q);
+  if (options?.source && options.source !== "all") params.set("source", options.source);
+  if (options?.limit !== undefined) params.set("limit", String(options.limit));
+  const query = params.size > 0 ? `?${params.toString()}` : "";
+  return tempoJson<CorpusSearchResponse>(`/corpus${query}`, {
+    ...(options?.signal ? { signal: options.signal } : {}),
+  });
+}
+
 export function openWorkspaceFolder(
   dir: string,
   options?: { stateDir?: string; signal?: AbortSignal },
@@ -235,6 +540,7 @@ export function openWorkspaceFolder(
 export function importWorkspacePaths(
   paths: string[],
   options?: {
+    titles?: Record<string, string>;
     dir?: string;
     workspaceDir?: string | null;
     copyIntoWorkspace?: boolean;
@@ -245,6 +551,7 @@ export function importWorkspacePaths(
     method: "POST",
     body: {
       paths,
+      ...(options?.titles ? { titles: options.titles } : {}),
       ...(options?.dir ? { dir: options.dir } : {}),
       ...(options?.copyIntoWorkspace !== undefined
         ? { copyIntoWorkspace: options.copyIntoWorkspace }
@@ -328,6 +635,15 @@ export interface AuditionAudioSlice {
   sampleRate: number | null;
 }
 
+export interface SoundAuditionAudioSlice {
+  bytes: ArrayBuffer;
+  startUs: number | null;
+  endUs: number | null;
+  soundStartUs: number | null;
+  soundEndUs: number | null;
+  sampleRateHz: number | null;
+}
+
 function parseOptionalHeaderInt(value: string | null): number | null {
   if (!value) return null;
   const parsed = Number(value);
@@ -379,18 +695,58 @@ export async function fetchAuditionAudio(
   };
 }
 
-export async function fetchAuditionAudioBytes(
+export async function fetchSoundAuditionAudio(
   songId: string,
-  params: { t0: number; t1: number; filter: AuditionFilter },
+  params: {
+    candidateId: string;
+    soundId?: string;
+    mode: SoundAuditionMode;
+  },
   signal?: AbortSignal,
-): Promise<ArrayBuffer> {
-  const slice = await fetchAuditionAudio(songId, params, signal);
-  return slice.bytes;
+): Promise<SoundAuditionAudioSlice> {
+  const query = new URLSearchParams({
+    candidateId: params.candidateId,
+    mode: params.mode,
+    ...(params.soundId ? { soundId: params.soundId } : {}),
+  });
+  const response = await fetch(
+    `${TEMPO_API_PREFIX}/songs/${encodeURIComponent(songId)}/sound-audition?${query.toString()}`,
+    {
+      ...(signal ? { signal } : {}),
+    },
+  );
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    let message = `Failed to render sound audition (HTTP ${response.status}).`;
+    if (text.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(text) as { error?: unknown };
+        if (typeof parsed.error === "string" && parsed.error.length > 0) {
+          message = parsed.error;
+        }
+      } catch {}
+    }
+    throw new Error(message);
+  }
+  const startUs = parseOptionalHeaderInt(response.headers.get("X-Slice-Start-Us"));
+  const endUs = parseOptionalHeaderInt(response.headers.get("X-Slice-End-Us"));
+  const soundStartUs = parseOptionalHeaderInt(response.headers.get("X-Sound-Start-Us"));
+  const soundEndUs = parseOptionalHeaderInt(response.headers.get("X-Sound-End-Us"));
+  const sampleRateHz = parseOptionalHeaderInt(response.headers.get("X-Sample-Rate-Hz"));
+  const bytes = await response.arrayBuffer();
+  return {
+    bytes,
+    startUs,
+    endUs,
+    soundStartUs,
+    soundEndUs,
+    sampleRateHz: sampleRateHz !== null && sampleRateHz > 0 ? sampleRateHz : null,
+  };
 }
 
 export function applySongOps(
   songId: string,
-  ops: EditOp | EditOp[],
+  ops: TempoEditCommand | TempoEditCommand[],
   signal?: AbortSignal,
   workspaceDir?: string | null,
 ): Promise<TempoSongSessionPayload> {
@@ -438,9 +794,79 @@ export function suggestSongSnaps(
   });
 }
 
+export function snapSongBar(
+  songId: string,
+  params: {
+    kind: "beat" | "boundary" | "sound_start" | "sound_end" | "candidate_start" | "candidate_end";
+    id?: string;
+    groupId?: string;
+    offerId?: string;
+    startUs?: number;
+    endUs?: number;
+    maxDistanceUs?: number;
+    candidate?: LandmarkSnapOption;
+  },
+  signal?: AbortSignal,
+  workspaceDir?: string | null,
+): Promise<TempoSnapBarResponse> {
+  return tempoJson<TempoSnapBarResponse>(`/songs/${encodeURIComponent(songId)}/snap-bar`, {
+    method: "POST",
+    body: { ...params },
+    includeWorkspaceHeader: true,
+    ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function guessSongSounds(
+  songId: string,
+  params: {
+    clickUs: number;
+    windowStartUs?: number;
+    windowEndUs?: number;
+    clampedStartUs?: number;
+    clampedEndUs?: number;
+    rejectedCandidateIds?: readonly string[];
+    rejectOfferIds?: readonly string[];
+    parentCandidateId?: string;
+    refineMode?: string;
+  },
+  signal?: AbortSignal,
+  workspaceDir?: string | null,
+): Promise<TempoSongSessionPayload> {
+  return tempoJson<TempoSongSessionPayload>(`/songs/${encodeURIComponent(songId)}/sounds/guess`, {
+    method: "POST",
+    body: { ...params },
+    includeWorkspaceHeader: true,
+    ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+export function refitSongSoundSpan(
+  songId: string,
+  params: {
+    soundId?: string;
+    groupId?: string;
+    offerId?: string;
+    startUs: number;
+    endUs: number;
+  },
+  signal?: AbortSignal,
+  workspaceDir?: string | null,
+): Promise<TempoSoundRefitResponse> {
+  return tempoJson<TempoSoundRefitResponse>(`/songs/${encodeURIComponent(songId)}/sounds/refit`, {
+    method: "POST",
+    body: { ...params },
+    includeWorkspaceHeader: true,
+    ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+    ...(signal ? { signal } : {}),
+  });
+}
+
 export function recomputeSong(
   songId: string,
-  params: { scope: Range | "song"; reason?: string },
+  params: { scope: TimeSpan | "song"; reason?: string },
   signal?: AbortSignal,
   workspaceDir?: string | null,
 ): Promise<TempoRecomputeResponse> {
@@ -489,6 +915,21 @@ export function acceptOffer(
   );
 }
 
+export function acceptOffersBatch(
+  songId: string,
+  offerIds: readonly string[],
+  signal?: AbortSignal,
+  workspaceDir?: string | null,
+): Promise<TempoOfferActionResponse> {
+  return tempoJson<TempoOfferActionResponse>(`/songs/${encodeURIComponent(songId)}/offers/accept`, {
+    method: "POST",
+    body: { offerIds },
+    includeWorkspaceHeader: true,
+    ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+    ...(signal ? { signal } : {}),
+  });
+}
+
 export function rejectOffer(
   songId: string,
   offerId: string,
@@ -506,6 +947,21 @@ export function rejectOffer(
       ...(signal ? { signal } : {}),
     },
   );
+}
+
+export function rejectOffersBatch(
+  songId: string,
+  offerIds: readonly string[],
+  signal?: AbortSignal,
+  workspaceDir?: string | null,
+): Promise<TempoOfferActionResponse> {
+  return tempoJson<TempoOfferActionResponse>(`/songs/${encodeURIComponent(songId)}/offers/reject`, {
+    method: "POST",
+    body: { offerIds },
+    includeWorkspaceHeader: true,
+    ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+    ...(signal ? { signal } : {}),
+  });
 }
 
 export function exportSong(

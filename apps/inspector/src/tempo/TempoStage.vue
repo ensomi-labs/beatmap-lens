@@ -1,14 +1,4 @@
 <script setup lang="ts">
-import type {
-  Beat,
-  GridFitItem,
-  Range,
-  Segment,
-  SnapCandidate,
-  SoundAnchor,
-  Span,
-  UnbeatCue,
-} from "ensomi";
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import type { PlayheadMotion } from "../stage-audio/display";
 import { createTimeViewEdgeAutoScroller } from "../stage-audio/edge-auto-scroll";
@@ -38,15 +28,40 @@ import {
   xToMs,
 } from "../stage-audio/time-view";
 import { peak } from "../stage-audio/waveform";
+import type {
+  GridFitItem,
+  LandmarkSnapOption,
+  TempoBeatView,
+  TempoBoundaryView,
+  TempoSegmentView,
+  TempoSoundAnchorView,
+  TempoSoundView,
+  TempoSoundVoiceItemView,
+  TempoSpanView,
+  TempoUnbeatView,
+  TimeSpan,
+} from "./client";
 import {
   formatSignedMs,
   type OfferBeatPreview,
   SNAP_ROLE_LABELS,
+  type SoundBarFocus,
   type StageVisualMode,
   type TempoSelection,
 } from "./state";
 
 export type LocatePhase = "move" | "end" | "cancel";
+
+export interface StageSoundPreview {
+  groupId: string;
+  offerId?: string;
+  label: string;
+  startUs: number;
+  endUs: number;
+  anchors: readonly TempoSoundAnchorView[];
+  voiceItems?: readonly TempoSoundVoiceItemView[];
+  activeBar: SoundBarFocus;
+}
 
 const props = defineProps<{
   buffer: AudioBuffer;
@@ -54,15 +69,18 @@ const props = defineProps<{
   bounds: TimeRange;
   view: TimeView;
   visualMode: StageVisualMode;
-  segments: readonly Segment[];
-  spans: readonly Span[];
-  beats: readonly Beat[];
-  unbeats: readonly UnbeatCue[];
-  sounds: readonly SoundAnchor[];
+  guessPointerMode?: boolean;
+  segments: readonly TempoSegmentView[];
+  boundaries?: readonly TempoBoundaryView[];
+  spans: readonly TempoSpanView[];
+  beats: readonly TempoBeatView[];
+  unbeats: readonly TempoUnbeatView[];
+  sounds: readonly TempoSoundView[];
   gridFit: readonly GridFitItem[];
   selection: TempoSelection;
-  activeRange: Range | null;
-  snapCandidates: readonly SnapCandidate[];
+  activeSoundPreview?: StageSoundPreview | null;
+  activeRange: TimeSpan | null;
+  snapCandidates: readonly LandmarkSnapOption[];
   offerPreview: OfferBeatPreview | null;
   abComparing: boolean;
   playheadMs: number;
@@ -77,10 +95,14 @@ const emit = defineEmits<{
   resize: [widthPx: number, devicePixelRatio: number];
   "hover-time": [timeMs: number | undefined];
   select: [selection: TempoSelection];
-  "range-select": [range: Range];
+  "range-select": [range: TimeSpan];
   "place-beat": [timeSec: number];
   "place-unbeat": [timeSec: number];
-  "apply-snap": [candidate: SnapCandidate];
+  "guess-sound": [timeSec: number];
+  "focus-candidate-bar": [bar: SoundBarFocus];
+  "refit-candidate-span": [startUs: number, endUs: number, bar: SoundBarFocus];
+  "refit-sound-span": [soundId: string, startUs: number, endUs: number, bar: SoundBarFocus];
+  "apply-snap": [candidate: LandmarkSnapOption];
   seek: [timeMs: number];
   locate: [timeMs: number, phase: LocatePhase];
 }>();
@@ -94,18 +116,25 @@ const loopRegionIdleColour = "rgba(255, 255, 255, 0.08)";
 const rangeFillColour = "rgba(101, 167, 250, 0.14)";
 const rangeEdgeColour = "rgba(101, 167, 250, 0.82)";
 const userBeatColour = "#ffffff";
+const clampedBeatColour = "#f5d76e";
 const draftBeatColour = "rgba(130, 184, 248, 0.82)";
 const candidateBeatColour = "#56e39f";
+const soundPreviewFill = "rgba(245, 185, 66, 0.14)";
+const soundPreviewEdge = "#f5b942";
+const soundAcceptedFill = "rgba(86, 227, 159, 0.14)";
+const soundAcceptedEdge = "#56e39f";
 const markCasingColour = "#06090e";
 const markSelectedPlate = "#2466c3";
 const locateTargetColour = "rgba(255, 77, 79, 0.9)";
 
 const rulerHeight = 22;
 const pulseHeight = 22;
-const soundsHeight = 22;
+const soundsHeight = 24;
 const dragThresholdPx = 4;
 const shiftDragThresholdPx = 6;
 const entityHitPx = 7;
+const barHandleHitPx = 8;
+const minSoundSpanUs = 5_000;
 
 const host = ref<HTMLDivElement>();
 const base = ref<HTMLCanvasElement>();
@@ -114,8 +143,16 @@ const playheadLine = ref<HTMLDivElement>();
 const size = ref({ width: 0, height: 0, dpr: 1 });
 const spectrogram = shallowRef<Spectrogram>();
 const hoverX = ref<number>();
+const hoveringBarHandle = ref(false);
 const pendingRange = ref<TimeRange>();
 const pendingLocate = ref<number>();
+const draggingSoundBar = ref<{
+  targetKind: "candidate" | "sound";
+  soundId?: string;
+  bar: SoundBarFocus;
+  startUs: number;
+  endUs: number;
+} | null>(null);
 
 const sampleRate = computed(() => props.buffer.sampleRate);
 const channels = computed(() =>
@@ -178,6 +215,11 @@ const selectedBeat = computed(() => {
   return sel.kind === "beat" ? props.beats.find((b) => b.id === sel.id) : undefined;
 });
 
+const selectedSoundObj = computed(() => {
+  const sel = props.selection;
+  return sel.kind === "sound" ? props.sounds.find((s) => s.id === sel.id) : undefined;
+});
+
 const inlineSnaps = computed(() => {
   if (!selectedBeat.value || props.snapCandidates.length === 0) return [];
   return props.snapCandidates.slice(0, 4);
@@ -226,17 +268,13 @@ function isViewportCoveredBy(coverage: SpecCoverage | null): boolean {
   const { visStartMs, visEndMs } = visibleTimeRangeMs();
   const visSpan = visEndMs - visStartMs;
 
-  // Must always cover the entire visible [visStartMs, visEndMs] span without any blank tail.
   if (coverage.startMs > visStartMs || coverage.endMs < visEndMs) {
     return false;
   }
-
-  // Upgrade coarse wide-view spectrogram back to full resolution when zooming back in.
   const targetHop = desiredHopForSpanMs(visSpan);
   if (coverage.frameHop > targetHop) {
     return false;
   }
-
   if (coverage.startMs <= props.bounds.startMs && coverage.endMs >= props.bounds.endMs) {
     return true;
   }
@@ -360,7 +398,6 @@ let observer: ResizeObserver | undefined;
 let baseFrame = 0;
 let overlayFrame = 0;
 let lineLayer: PlayheadLayer | undefined;
-
 let rangeAnchorMs: number | undefined;
 
 const edgeAutoScroller = createTimeViewEdgeAutoScroller({
@@ -426,12 +463,14 @@ watch(
     props.view,
     props.visualMode,
     props.segments,
+    props.boundaries,
     props.spans,
     props.beats,
     props.unbeats,
     props.sounds,
     props.gridFit,
     props.selection,
+    props.activeSoundPreview,
     props.activeRange,
     props.snapCandidates,
     props.offerPreview,
@@ -444,7 +483,7 @@ watch(
 );
 
 watch(
-  () => [hoverX.value, pendingRange.value, pendingLocate.value, props.view],
+  () => [hoverX.value, pendingRange.value, pendingLocate.value, draggingSoundBar.value, props.view],
   () => {
     if (!baseFrame) drawOverlay();
   },
@@ -528,7 +567,7 @@ function drawBase() {
   drawWaveform(context);
   drawRuler(context);
   drawPulseAndSnaps(context);
-  drawSoundsLane(context);
+  drawSoundsLaneAndBars(context);
   drawActiveRange(context);
   drawOverlay();
   placePlayhead();
@@ -571,7 +610,8 @@ function drawSegmentBackdrops(context: CanvasRenderingContext2D) {
   const { dpr, width } = size.value;
   const L = lanes.value;
   const bodyTop = (L.spectrogram.height > 0 ? L.spectrogram.top : L.waveform.top) * dpr;
-  const bodyHeight = (L.pulse.top - (L.spectrogram.height > 0 ? L.spectrogram.top : L.waveform.top)) * dpr;
+  const bodyHeight =
+    (L.pulse.top - (L.spectrogram.height > 0 ? L.spectrogram.top : L.waveform.top)) * dpr;
   if (bodyHeight <= 0) return;
 
   const startSec = props.view.startMs / 1000;
@@ -596,8 +636,23 @@ function drawSegmentBackdrops(context: CanvasRenderingContext2D) {
     }
     if (i > 0 && seg.t0 >= startSec && seg.t0 <= endSec) {
       const bx = deviceX(seg.t0 * 1000);
-      context.fillStyle = "rgba(255, 255, 255, 0.22)";
-      dashedVline(context, bx, bodyTop, bodyHeight, Math.max(1, Math.round(dpr)), 4 * dpr, 4 * dpr);
+      const matchedBnd = (props.boundaries ?? []).find(
+        (b) => Math.abs(b.timeSec - seg.t0) <= 1e-4,
+      );
+      const isSelectedBnd =
+        props.selection.kind === "boundary" &&
+        matchedBnd !== undefined &&
+        props.selection.id === matchedBnd.id;
+      context.fillStyle = isSelectedBnd ? rangeEdgeColour : "rgba(255, 255, 255, 0.22)";
+      dashedVline(
+        context,
+        bx,
+        bodyTop,
+        bodyHeight,
+        Math.max(1, Math.round(dpr)) * (isSelectedBnd ? 2 : 1),
+        4 * dpr,
+        4 * dpr,
+      );
     }
   }
 }
@@ -712,7 +767,6 @@ function drawPulseAndSnaps(context: CanvasRenderingContext2D) {
   const lineHeight = pulseTop - lineTop;
   const glyphY = pulseTop + pulseH * 0.52;
 
-  // Draw snap candidates subtly when a Beat is selected.
   if (props.selection.kind === "beat" && props.snapCandidates.length > 0) {
     for (const cand of props.snapCandidates.slice(0, 4)) {
       const cMs = cand.targetSec * 1000;
@@ -731,7 +785,6 @@ function drawPulseAndSnaps(context: CanvasRenderingContext2D) {
     return ms >= startMs - 20 && ms <= endMs + 20;
   });
 
-  // Dense guard when zoomed very far out on a 5-minute track.
   const avgBeatPx =
     visibleBeats.length > 1
       ? (((visibleBeats.at(-1)?.timeSec ?? 0) - (visibleBeats[0]?.timeSec ?? 0)) * 1000) /
@@ -745,6 +798,7 @@ function drawPulseAndSnaps(context: CanvasRenderingContext2D) {
     const isSelected = props.selection.kind === "beat" && props.selection.id === beat.id;
     const isRemovedInPreview = isComparingOffer && removedIds.has(beat.id);
     const isUser = beat.source === "user";
+    const isClamped = beat.intent === "clamp";
 
     if (isSelected) {
       context.fillStyle = rangeFillColour;
@@ -761,7 +815,15 @@ function drawPulseAndSnaps(context: CanvasRenderingContext2D) {
       continue;
     }
 
-    context.fillStyle = isSelected || isUser ? userBeatColour : draftBeatColour;
+    const beatCol = isSelected
+      ? userBeatColour
+      : isClamped
+        ? clampedBeatColour
+        : isUser
+          ? userBeatColour
+          : draftBeatColour;
+
+    context.fillStyle = beatCol;
     if (avgBeatPx >= 2.5 || isSelected || isUser) {
       vline(context, x, lineTop, lineHeight, lineW);
     } else {
@@ -774,7 +836,7 @@ function drawPulseAndSnaps(context: CanvasRenderingContext2D) {
         context.fillStyle = markSelectedPlate;
         context.fillRect(x - r * 1.5, glyphY - r * 1.4, r * 3, r * 2.8);
       }
-      context.fillStyle = isSelected || isUser ? userBeatColour : draftBeatColour;
+      context.fillStyle = beatCol;
       context.beginPath();
       context.moveTo(x - r, glyphY - r * 0.75);
       context.lineTo(x + r, glyphY - r * 0.75);
@@ -784,7 +846,6 @@ function drawPulseAndSnaps(context: CanvasRenderingContext2D) {
     }
   }
 
-  // Draw candidate / ghost beats when an offer exists (brighter while holding Alt A/B).
   if (props.offerPreview) {
     for (const cand of props.offerPreview.candidateBeats) {
       const ms = cand.timeSec * 1000;
@@ -810,7 +871,6 @@ function drawPulseAndSnaps(context: CanvasRenderingContext2D) {
     }
   }
 
-  // Standalone Unbeat cues rendered as subtle muted `×` ticks along the Pulse baseline.
   for (const unbeat of props.unbeats) {
     const ms = unbeat.timeSec * 1000;
     if (ms < startMs - 20 || ms > endMs + 20) continue;
@@ -839,7 +899,82 @@ function drawPulseAndSnaps(context: CanvasRenderingContext2D) {
   }
 }
 
-function drawSoundsLane(context: CanvasRenderingContext2D) {
+function drawSpanBarHandles(
+  context: CanvasRenderingContext2D,
+  options: {
+    startUs: number;
+    endUs: number;
+    activeBar: SoundBarFocus;
+    fillColour: string;
+    edgeColour: string;
+    anchors?: readonly TempoSoundAnchorView[];
+    label?: string;
+  },
+) {
+  const L = lanes.value;
+  const { dpr, width } = size.value;
+  const bodyTop = (L.spectrogram.height > 0 ? L.spectrogram.top : L.waveform.top) * dpr;
+  const bottomY = (L.sounds.top + L.sounds.height) * dpr;
+  const spanH = Math.max(1, bottomY - bodyTop);
+
+  const x0 = deviceX(options.startUs / 1000);
+  const x1 = deviceX(options.endUs / 1000);
+  const clampedL = Math.max(0, x0);
+  const clampedR = Math.min(width * dpr, x1);
+
+  if (clampedR > clampedL) {
+    context.fillStyle = options.fillColour;
+    context.fillRect(clampedL, bodyTop, clampedR - clampedL, spanH);
+  }
+
+  // Anchor markers inside [startUs, endUs]
+  if (options.anchors) {
+    for (const a of options.anchors) {
+      const ax = deviceX(a.atUs / 1000);
+      if (ax < -10 || ax > width * dpr + 10) continue;
+      context.fillStyle = "rgba(255, 255, 255, 0.42)";
+      dashedVline(context, ax, bodyTop, spanH - L.sounds.height * dpr, Math.max(1, Math.round(dpr)), 2 * dpr, 4 * dpr);
+    }
+  }
+
+  // Start Bar Handle `[`
+  const startFocused = options.activeBar === "start";
+  const startW = Math.max(1, Math.round(dpr)) * (startFocused ? 2.5 : 1.5);
+  context.fillStyle = startFocused ? "#ffffff" : options.edgeColour;
+  vline(context, x0, bodyTop, spanH, startW);
+  const capW = 6 * dpr;
+  const capH = 2 * dpr;
+  context.fillRect(x0, bodyTop, capW, capH);
+  context.fillRect(x0, bottomY - capH, capW, capH);
+
+  // End Bar Handle `]`
+  const endFocused = options.activeBar === "end";
+  const endW = Math.max(1, Math.round(dpr)) * (endFocused ? 2.5 : 1.5);
+  context.fillStyle = endFocused ? "#ffffff" : options.edgeColour;
+  vline(context, x1, bodyTop, spanH, endW);
+  context.fillRect(x1 - capW, bodyTop, capW, capH);
+  context.fillRect(x1 - capW, bottomY - capH, capW, capH);
+
+  if (options.label && x1 - x0 >= 44 * dpr) {
+    context.font = `${9.5 * dpr}px "Azeret Mono Variable", ui-monospace, monospace`;
+    context.textBaseline = "top";
+    const text = options.label;
+    const tw = Math.min(x1 - x0 - 8 * dpr, context.measureText(text).width + 6 * dpr);
+    const tx = Math.max(4 * dpr, x0 + 4 * dpr);
+    const ty = bodyTop + 4 * dpr;
+    context.fillStyle = "rgba(11, 17, 23, 0.84)";
+    context.fillRect(tx - 2 * dpr, ty - 1 * dpr, tw, 13 * dpr);
+    context.save();
+    context.beginPath();
+    context.rect(tx - 2 * dpr, ty - 1 * dpr, tw, 13 * dpr);
+    context.clip();
+    context.fillStyle = options.edgeColour;
+    context.fillText(text, tx + 1 * dpr, ty);
+    context.restore();
+  }
+}
+
+function drawSoundsLaneAndBars(context: CanvasRenderingContext2D) {
   const lane = lanes.value.sounds;
   const { dpr, width } = size.value;
   const top = lane.top * dpr;
@@ -859,21 +994,40 @@ function drawSoundsLane(context: CanvasRenderingContext2D) {
   context.textBaseline = "middle";
 
   for (const sound of props.sounds) {
-    const ms = sound.timeSec * 1000;
-    if (ms < startMs - 20 || ms > endMs + 20) continue;
-    const x = deviceX(ms);
+    const startSecMs = sound.startSec * 1000;
+    const endSecMs = sound.endSec * 1000;
+    const anchorMs = sound.timeSec * 1000;
+    if (endSecMs < startMs - 20 || startSecMs > endMs + 20) continue;
+
+    const isSelected = props.selection.kind === "sound" && props.selection.id === sound.id;
+    const isAcceptedOrUser = sound.source !== "import";
+
+    // Accepted / user sound span pill on Sounds lane
+    if (isAcceptedOrUser) {
+      const sx0 = deviceX(startSecMs);
+      const sx1 = Math.max(sx0 + 3 * dpr, deviceX(endSecMs));
+      const pillTop = top + 3 * dpr;
+      const pillH = height - 6 * dpr;
+      context.fillStyle = isSelected
+        ? "rgba(86, 227, 159, 0.30)"
+        : "rgba(86, 227, 159, 0.16)";
+      context.fillRect(sx0, pillTop, sx1 - sx0, pillH);
+      context.strokeStyle = isSelected ? "#ffffff" : soundAcceptedEdge;
+      context.lineWidth = (isSelected ? 1.5 : 1) * dpr;
+      context.strokeRect(sx0, pillTop, sx1 - sx0, pillH);
+    }
+
+    const x = deviceX(anchorMs);
     const fit = gridFitBySoundId.value.get(sound.id);
     const status = fit?.status ?? "on_grid";
-    const isSelected = props.selection.kind === "sound" && props.selection.id === sound.id;
     const r = (isSelected ? 4.2 : 3.1) * dpr;
 
-    if (isSelected) {
+    if (isSelected && !isAcceptedOrUser) {
       context.fillStyle = markSelectedPlate;
       context.fillRect(x - r * 1.7, midY - r * 1.7, r * 3.4, r * 3.4);
     }
 
     if (status === "unexplained") {
-      // Signed residual whisker from slotTimeSec to sound.timeSec.
       if (fit && fit.slotTimeSec !== null && Number.isFinite(fit.residualMs)) {
         const slotX = deviceX(fit.slotTimeSec * 1000);
         context.strokeStyle = "rgba(245, 185, 66, 0.72)";
@@ -908,14 +1062,58 @@ function drawSoundsLane(context: CanvasRenderingContext2D) {
         context.fillText(String(div === 12 ? 6 : div), x + (r + 2.5 * dpr), midY);
       }
     } else {
-      // on_grid hollow marker
       context.strokeStyle =
-        sound.source === "user" || isSelected ? "#ffffff" : "rgba(176, 190, 206, 0.62)";
-      context.lineWidth = (sound.source === "user" ? 1.5 : 1.15) * dpr;
+        isAcceptedOrUser || isSelected ? "#ffffff" : "rgba(176, 190, 206, 0.62)";
+      context.lineWidth = (isAcceptedOrUser ? 1.5 : 1.15) * dpr;
       context.beginPath();
       context.arc(x, midY, r * 0.85, 0, Math.PI * 2);
       context.stroke();
     }
+  }
+
+  // Selected Sound full-height [start, end] draggable bars
+  const selSound = selectedSoundObj.value;
+  if (selSound && draggingSoundBar.value?.targetKind !== "sound") {
+    const activeBar: SoundBarFocus =
+      props.selection.kind === "sound" ? (props.selection.bar ?? "start") : "start";
+    drawSpanBarHandles(context, {
+      startUs: selSound.startUs,
+      endUs: selSound.endUs,
+      activeBar,
+      fillColour: soundAcceptedFill,
+      edgeColour: soundAcceptedEdge,
+      anchors: selSound.anchors,
+      label: selSound.label,
+    });
+  }
+
+  // Active Candidate Preview full-height [start, end] draggable bars + chord voice sub-lanes
+  const preview = props.activeSoundPreview;
+  if (preview && draggingSoundBar.value?.targetKind !== "candidate") {
+    if (preview.voiceItems && preview.voiceItems.length > 1) {
+      const voiceCount = preview.voiceItems.length;
+      const rowH = Math.max(2 * dpr, (height - 4 * dpr) / voiceCount);
+      for (let i = 0; i < voiceCount; i += 1) {
+        const v = preview.voiceItems[i]!;
+        const vx0 = deviceX(v.startUs / 1000);
+        const vx1 = Math.max(vx0 + 3 * dpr, deviceX(v.endUs / 1000));
+        const vy = top + 2 * dpr + i * rowH;
+        context.fillStyle =
+          preview.offerId === v.offerId
+            ? "rgba(245, 185, 66, 0.55)"
+            : "rgba(245, 185, 66, 0.28)";
+        context.fillRect(vx0, vy, vx1 - vx0, Math.max(1.5 * dpr, rowH - 1 * dpr));
+      }
+    }
+    drawSpanBarHandles(context, {
+      startUs: preview.startUs,
+      endUs: preview.endUs,
+      activeBar: preview.activeBar,
+      fillColour: soundPreviewFill,
+      edgeColour: soundPreviewEdge,
+      anchors: preview.anchors,
+      label: preview.label,
+    });
   }
 }
 
@@ -945,6 +1143,17 @@ function drawOverlay() {
   const { dpr, width, height } = size.value;
   const L = lanes.value;
   context.clearRect(0, 0, canvas.width, canvas.height);
+
+  if (draggingSoundBar.value) {
+    const drag = draggingSoundBar.value;
+    drawSpanBarHandles(context, {
+      startUs: drag.startUs,
+      endUs: drag.endUs,
+      activeBar: drag.bar,
+      fillColour: drag.targetKind === "candidate" ? soundPreviewFill : soundAcceptedFill,
+      edgeColour: drag.targetKind === "candidate" ? soundPreviewEdge : soundAcceptedEdge,
+    });
+  }
 
   if (pendingRange.value) {
     const left = deviceX(pendingRange.value.startMs);
@@ -1013,6 +1222,68 @@ function placePlayhead() {
   lineLayer.hold(lineLeft(deviceX(props.playheadMs), width) / dpr);
 }
 
+interface HitBarTarget {
+  targetKind: "candidate" | "sound";
+  soundId?: string;
+  bar: SoundBarFocus;
+  startUs: number;
+  endUs: number;
+}
+
+function hitTestBarHandle(x: number, y: number): HitBarTarget | null {
+  if (y < lanes.value.ruler.height) return null;
+  let best: (HitBarTarget & { distPx: number }) | null = null;
+
+  const checkSpan = (
+    targetKind: "candidate" | "sound",
+    startUs: number,
+    endUs: number,
+    soundId?: string,
+  ) => {
+    const startX = msToX(props.view, startUs / 1000);
+    const endX = msToX(props.view, endUs / 1000);
+    const dStart = Math.abs(x - startX);
+    const dEnd = Math.abs(x - endX);
+    if (dStart <= barHandleHitPx && (!best || dStart < best.distPx)) {
+      best = {
+        targetKind,
+        bar: "start",
+        startUs,
+        endUs,
+        distPx: dStart,
+        ...(soundId ? { soundId } : {}),
+      };
+    }
+    if (dEnd <= barHandleHitPx && (!best || dEnd <= best.distPx)) {
+      best = {
+        targetKind,
+        bar: "end",
+        startUs,
+        endUs,
+        distPx: dEnd,
+        ...(soundId ? { soundId } : {}),
+      };
+    }
+  };
+
+  if (props.activeSoundPreview) {
+    checkSpan(
+      "candidate",
+      props.activeSoundPreview.startUs,
+      props.activeSoundPreview.endUs,
+    );
+  }
+  if (selectedSoundObj.value) {
+    checkSpan(
+      "sound",
+      selectedSoundObj.value.startUs,
+      selectedSoundObj.value.endUs,
+      selectedSoundObj.value.id,
+    );
+  }
+  return best;
+}
+
 let press:
   | {
       x: number;
@@ -1024,6 +1295,7 @@ let press:
       timeMs: number;
       view: TimeView;
       dragging: boolean;
+      barHit: HitBarTarget | null;
     }
   | undefined;
 
@@ -1048,27 +1320,69 @@ function onPointerDown(event: PointerEvent) {
   if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   const { x, y } = localPoint(event);
   const timeMs = xToMs(props.view, x);
+  const secondary = event.button === 2 || (event.button === 0 && event.ctrlKey);
+  const barHit = !locate && !secondary && !event.shiftKey ? hitTestBarHandle(x, y) : null;
+
   press = {
     x,
     y,
     lane: laneAt(y),
     locate,
-    secondary: event.button === 2 || (event.button === 0 && event.ctrlKey),
+    secondary,
     shift: event.shiftKey,
     timeMs,
     view: props.view,
     dragging: false,
+    barHit,
   };
+
+  if (barHit) {
+    if (barHit.targetKind === "candidate") {
+      emit("focus-candidate-bar", barHit.bar);
+    } else if (barHit.soundId) {
+      emit("select", { kind: "sound", id: barHit.soundId, bar: barHit.bar });
+    }
+  }
+
   overlay.value?.setPointerCapture?.(event.pointerId);
 }
 
 function onPointerMove(event: PointerEvent) {
-  const { x, rect } = localPoint(event);
+  const { x, y, rect } = localPoint(event);
   hoverX.value = x;
   emit("hover-time", xToMs(props.view, x));
-  if (!press) return;
+  if (!press) {
+    hoveringBarHandle.value = hitTestBarHandle(x, y) !== null;
+    return;
+  }
+
   const dx = x - press.x;
-  const isRangeGesture = (press.shift || press.lane === "ruler") && !press.secondary && !press.locate;
+  if (press.barHit) {
+    if (!press.dragging && Math.abs(dx) < 2) return;
+    press.dragging = true;
+    const maxDurUs = Math.round(props.bounds.endMs * 1000);
+    const pointerUs = Math.round(
+      Math.min(props.bounds.endMs, Math.max(props.bounds.startMs, xToMs(props.view, x))) * 1000,
+    );
+    let nextStartUs = press.barHit.startUs;
+    let nextEndUs = press.barHit.endUs;
+    if (press.barHit.bar === "start") {
+      nextStartUs = Math.min(nextEndUs - minSoundSpanUs, Math.max(0, pointerUs));
+    } else {
+      nextEndUs = Math.min(maxDurUs, Math.max(nextStartUs + minSoundSpanUs, pointerUs));
+    }
+    draggingSoundBar.value = {
+      targetKind: press.barHit.targetKind,
+      bar: press.barHit.bar,
+      startUs: nextStartUs,
+      endUs: nextEndUs,
+      ...(press.barHit.soundId ? { soundId: press.barHit.soundId } : {}),
+    };
+    return;
+  }
+
+  const isRangeGesture =
+    (press.shift || press.lane === "ruler") && !press.secondary && !press.locate;
   const threshold = isRangeGesture ? shiftDragThresholdPx : dragThresholdPx;
   if (!press.dragging && Math.abs(dx) < threshold) return;
   press.dragging = true;
@@ -1101,7 +1415,6 @@ function onPointerMove(event: PointerEvent) {
     return;
   }
 
-  // Pan view on right-drag or primary drag when not shift-dragging a range.
   emit("manual-pan");
   emit("update:view", {
     startMs: press.view.startMs - dx * press.view.msPerPx,
@@ -1116,6 +1429,25 @@ function onPointerUp(event: PointerEvent) {
   press = undefined;
   if (!current) return;
   const { x } = localPoint(event);
+
+  if (current.barHit) {
+    const activeDrag = draggingSoundBar.value;
+    draggingSoundBar.value = null;
+    if (current.dragging && activeDrag) {
+      if (activeDrag.targetKind === "candidate") {
+        emit("refit-candidate-span", activeDrag.startUs, activeDrag.endUs, activeDrag.bar);
+      } else if (activeDrag.soundId) {
+        emit(
+          "refit-sound-span",
+          activeDrag.soundId,
+          activeDrag.startUs,
+          activeDrag.endUs,
+          activeDrag.bar,
+        );
+      }
+    }
+    return;
+  }
 
   if (current.locate) {
     pendingLocate.value = undefined;
@@ -1155,21 +1487,32 @@ function onPointerUp(event: PointerEvent) {
   }
 
   if (current.lane === "sounds") {
-    let nearSound: SoundAnchor | undefined;
+    let nearSound: TempoSoundView | undefined;
+    let nearDist = Number.POSITIVE_INFINITY;
     for (const s of props.sounds) {
-      const dist = Math.abs(s.timeSec - timeSec);
-      if (dist <= tolSec && (!nearSound || dist < Math.abs(nearSound.timeSec - timeSec))) {
+      const anchorDist = Math.abs(s.timeSec - timeSec);
+      const insideSpan = s.source !== "import" && timeSec >= s.startSec && timeSec <= s.endSec;
+      const effDist = insideSpan ? Math.min(anchorDist, tolSec * 0.5) : anchorDist;
+      if (effDist <= tolSec && effDist < nearDist) {
         nearSound = s;
+        nearDist = effDist;
       }
     }
     if (nearSound) {
-      emit("select", { kind: "sound", id: nearSound.id });
+      const closerBar: SoundBarFocus =
+        Math.abs(timeSec - nearSound.endSec) < Math.abs(timeSec - nearSound.startSec)
+          ? "end"
+          : "start";
+      emit("select", { kind: "sound", id: nearSound.id, bar: closerBar });
       return;
     }
+    // Clicking empty space in the Sounds lane triggers interactive Sound-Source Guessing at t0!
+    emit("guess-sound", timeSec);
+    return;
   }
 
   if (current.lane === "pulse") {
-    let nearUnbeat: UnbeatCue | undefined;
+    let nearUnbeat: TempoUnbeatView | undefined;
     for (const u of props.unbeats) {
       const dist = Math.abs(u.timeSec - timeSec);
       if (dist <= tolSec && (!nearUnbeat || dist < Math.abs(nearUnbeat.timeSec - timeSec))) {
@@ -1182,7 +1525,7 @@ function onPointerUp(event: PointerEvent) {
     }
   }
 
-  let nearBeat: Beat | undefined;
+  let nearBeat: TempoBeatView | undefined;
   for (const b of props.beats) {
     const dist = Math.abs(b.timeSec - timeSec);
     if (dist <= tolSec && (!nearBeat || dist < Math.abs(nearBeat.timeSec - timeSec))) {
@@ -1191,6 +1534,26 @@ function onPointerUp(event: PointerEvent) {
   }
   if (nearBeat) {
     emit("select", { kind: "beat", id: nearBeat.id });
+    return;
+  }
+
+  // Hit-test interior segment boundary lines on stage body
+  if (props.boundaries && props.boundaries.length > 0) {
+    let nearBoundary: TempoBoundaryView | undefined;
+    for (const bnd of props.boundaries) {
+      const dist = Math.abs(bnd.timeSec - timeSec);
+      if (dist <= tolSec && (!nearBoundary || dist < Math.abs(nearBoundary.timeSec - timeSec))) {
+        nearBoundary = bnd;
+      }
+    }
+    if (nearBoundary) {
+      emit("select", { kind: "boundary", id: nearBoundary.id });
+      return;
+    }
+  }
+
+  if (props.guessPointerMode) {
+    emit("guess-sound", timeSec);
     return;
   }
 
@@ -1208,12 +1571,14 @@ function onPointerCancel() {
   rangeAnchorMs = undefined;
   if (press?.locate) emit("locate", press.timeMs, "cancel");
   press = undefined;
+  draggingSoundBar.value = null;
   pendingRange.value = undefined;
   pendingLocate.value = undefined;
 }
 
 function onPointerLeave() {
   hoverX.value = undefined;
+  hoveringBarHandle.value = false;
   emit("hover-time", undefined);
 }
 
@@ -1248,9 +1613,10 @@ function cancelDrag(): boolean {
   edgeAutoScroller.stop();
   rangeAnchorMs = undefined;
   const locate = press?.locate;
-  const active = Boolean(press?.dragging || locate);
+  const active = Boolean(press?.dragging || locate || draggingSoundBar.value);
   if (locate && press) emit("locate", press.timeMs, "cancel");
   press = undefined;
+  draggingSoundBar.value = null;
   pendingRange.value = undefined;
   pendingLocate.value = undefined;
   return active;
@@ -1266,8 +1632,11 @@ defineExpose({ cancelDrag });
     <canvas
       ref="overlay"
       class="tempo-stage-canvas tempo-stage-overlay"
+      :class="{
+        'is-bar-resize': hoveringBarHandle || draggingSoundBar !== null,
+      }"
       role="img"
-      aria-label="Waveform, spectrogram, pulse beats, unbeat cues, and derived sounds; Shift+drag selects a range, click selects beats or sounds, Option+click locates the playhead"
+      aria-label="Waveform, spectrogram, pulse beats, unbeat cues, and sounds; click Sounds lane to guess a sound layer, drag start or end bars to refit, Shift+drag selects a range, Option+click locates playhead"
       @pointerdown="onPointerDown"
       @mousedown="onMouseDefault"
       @auxclick="onMouseDefault"
@@ -1288,7 +1657,7 @@ defineExpose({ cancelDrag });
     >
       <button
         v-for="(cand, idx) in inlineSnaps"
-        :key="cand.eventId"
+        :key="cand.id"
         type="button"
         class="tempo-snap-chip"
         :aria-keyshortcuts="String(idx + 1)"
@@ -1324,6 +1693,10 @@ defineExpose({ cancelDrag });
 .tempo-stage-overlay {
   cursor: crosshair;
   touch-action: none;
+}
+
+.tempo-stage-overlay.is-bar-resize {
+  cursor: ew-resize;
 }
 
 .tempo-stage-playhead {

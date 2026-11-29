@@ -21,17 +21,24 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import type { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
-  assertTraceEventEnvelope,
-  canonicalJson,
-  foldTrace,
-  rankInboxSpans,
-  type SessionState,
-  type Span,
-  type SpanPriority,
-  serializeTraceNdjson,
-  type TraceEvent,
+  type AudioBinding,
+  createKernelSession,
+  foldKernelJournal,
+  type JournalEntry,
+  type KernelSession,
+  type KernelState,
+  type SpecialistRegistry,
+  sampleIndex,
+  us,
+  usToSec,
 } from "ensomi";
 import { fullPath } from "../local-service.ts";
+import {
+  type AcceptedSoundMetadata,
+  type InboxSpan,
+  rankKernelInboxSpans,
+  type SpanPriority,
+} from "./projections.ts";
 
 export const SUPPORTED_AUDIO_EXTENSIONS = [
   ".mp3",
@@ -45,6 +52,48 @@ export const SUPPORTED_AUDIO_EXTENSIONS = [
 const AUDIO_EXT_SET = new Set<string>(SUPPORTED_AUDIO_EXTENSIONS);
 
 export const VALID_SONG_ID_RE = /^[a-z0-9][a-z0-9_-]{0,120}$/;
+
+export const TEMPO_JOURNAL_FORMAT = "ensomi-tempo-journal";
+export const TEMPO_JOURNAL_VERSION = 2;
+
+export interface JournalHeaderLine {
+  readonly format: typeof TEMPO_JOURNAL_FORMAT;
+  readonly version: typeof TEMPO_JOURNAL_VERSION;
+  readonly type: "header";
+  readonly songId: string;
+  readonly audioPath?: string;
+  readonly audio: {
+    readonly audioHash: string;
+    readonly sampleRateHz: number;
+    readonly sampleCount: number;
+    readonly durationUs: number;
+  };
+}
+
+export interface JournalRecordLine {
+  readonly format: typeof TEMPO_JOURNAL_FORMAT;
+  readonly version: typeof TEMPO_JOURNAL_VERSION;
+  readonly seq: number;
+  readonly entry?: JournalEntry;
+  readonly meta?: {
+    readonly ready?: boolean;
+    readonly soundEntities?: Readonly<Record<string, AcceptedSoundMetadata>>;
+  };
+}
+
+export type PersistedJournalLine = JournalHeaderLine | JournalRecordLine;
+
+export function createSongKernelSession(options: {
+  audio: AudioBinding;
+  journal?: readonly JournalEntry[];
+  specialists?: SpecialistRegistry;
+}): KernelSession {
+  return createKernelSession({
+    audio: options.audio,
+    ...(options.journal !== undefined ? { journal: options.journal } : {}),
+    ...(options.specialists !== undefined ? { specialists: options.specialists } : {}),
+  });
+}
 
 export function isValidSongId(songId: string): boolean {
   return typeof songId === "string" && VALID_SONG_ID_RE.test(songId);
@@ -250,18 +299,23 @@ export interface TraceAppendResult {
   skipped: number;
 }
 
+export interface LoadedJournalResult {
+  header: JournalHeaderLine | null;
+  audio: AudioBinding | null;
+  records: JournalRecordLine[];
+  entries: JournalEntry[];
+  ready: boolean;
+  lastSeq: number;
+  legacyIncompatible: boolean;
+  rotatedLegacy?: boolean;
+}
+
 function createStoreWorkspaceConflictError(
   message = "Active workspace changed in another tab — reopen workspace.",
 ): Error {
   const err = new Error(message);
   err.name = "ConflictError";
   return err;
-}
-
-interface InspectedTrace {
-  events: TraceEvent[];
-  needsLeadingNewline: boolean;
-  truncateBytes?: number;
 }
 
 function assertNotTimingFile(path: string): void {
@@ -271,16 +325,70 @@ function assertNotTimingFile(path: string): void {
   }
 }
 
-function inspectTraceContent(raw: string, allowTruncatedTail: boolean): InspectedTrace {
-  if (raw.length === 0) return { events: [], needsLeadingNewline: false };
+function canonicalJson(val: unknown): string {
+  if (val === null || typeof val !== "object") return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map(canonicalJson).join(",")}]`;
+  const rec = val as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  return `{${keys
+    .filter((k) => rec[k] !== undefined)
+    .map((k) => `${JSON.stringify(k)}:${canonicalJson(rec[k])}`)
+    .join(",")}}`;
+}
+
+function isV2JournalObject(parsed: unknown): parsed is Record<string, unknown> {
+  return (
+    Boolean(parsed) &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    (parsed as Record<string, unknown>).format === TEMPO_JOURNAL_FORMAT &&
+    (parsed as Record<string, unknown>).version === TEMPO_JOURNAL_VERSION
+  );
+}
+
+interface InspectedJournal {
+  header: JournalHeaderLine | null;
+  records: JournalRecordLine[];
+  entries: JournalEntry[];
+  ready: boolean;
+  lastSeq: number;
+  legacyIncompatible: boolean;
+  needsLeadingNewline: boolean;
+  truncateBytes?: number;
+}
+
+export function inspectJournalContent(raw: string, allowTruncatedTail: boolean): InspectedJournal {
+  if (raw.length === 0) {
+    return {
+      header: null,
+      records: [],
+      entries: [],
+      ready: false,
+      lastSeq: 0,
+      legacyIncompatible: false,
+      needsLeadingNewline: false,
+    };
+  }
   const hasTrailingNewline = raw.endsWith("\n");
   const lines = raw.split(/\r?\n/);
   if (hasTrailingNewline) lines.pop();
-  if (lines.length === 0) return { events: [], needsLeadingNewline: false };
+  if (lines.length === 0) {
+    return {
+      header: null,
+      records: [],
+      entries: [],
+      ready: false,
+      lastSeq: 0,
+      legacyIncompatible: false,
+      needsLeadingNewline: false,
+    };
+  }
 
-  const events: TraceEvent[] = [];
-  const seenIds = new Set<string>();
-  let prevSeq = -1;
+  let header: JournalHeaderLine | null = null;
+  const records: JournalRecordLine[] = [];
+  const entries: JournalEntry[] = [];
+  let ready = false;
+  let prevSeq = 0;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
@@ -289,7 +397,7 @@ function inspectTraceContent(raw: string, allowTruncatedTail: boolean): Inspecte
     const lineNum = i + 1;
     if (line.trim().length === 0) {
       if (isLast) break;
-      throw new Error(`Invalid Tempo trace file: empty line at line ${lineNum}.`);
+      throw new Error(`Invalid Tempo journal file: empty line at line ${lineNum}.`);
     }
     let parsed: unknown;
     try {
@@ -299,54 +407,115 @@ function inspectTraceContent(raw: string, allowTruncatedTail: boolean): Inspecte
         const lastNewline = raw.lastIndexOf("\n");
         const truncateBytes =
           lastNewline >= 0 ? Buffer.byteLength(raw.slice(0, lastNewline + 1), "utf8") : 0;
-        return { events, needsLeadingNewline: false, truncateBytes };
+        return {
+          header,
+          records,
+          entries,
+          ready,
+          lastSeq: prevSeq,
+          legacyIncompatible: false,
+          needsLeadingNewline: false,
+          truncateBytes,
+        };
       }
       throw new Error(
-        `Invalid Tempo trace file at line ${lineNum}: ${error instanceof Error ? error.message : String(error)}`,
+        `Invalid Tempo journal file at line ${lineNum}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    const event = assertTraceEventEnvelope(parsed);
-    if (prevSeq >= 0 && event.seq <= prevSeq) {
+
+    if (!isV2JournalObject(parsed)) {
+      // Legacy pre-v2 trace detected (e.g. schemaVersion: "0.2.0"): gracefully flag for archive/reset!
+      return {
+        header: null,
+        records: [],
+        entries: [],
+        ready: false,
+        lastSeq: 0,
+        legacyIncompatible: true,
+        needsLeadingNewline: false,
+      };
+    }
+
+    if (parsed.type === "header") {
+      if (i !== 0 || header !== null) {
+        throw new Error(
+          `Invalid Tempo journal file: duplicate or misplaced header at line ${lineNum}.`,
+        );
+      }
+      const rawAudio = parsed.audio as Record<string, unknown> | undefined;
+      if (
+        !rawAudio ||
+        typeof rawAudio.audioHash !== "string" ||
+        typeof rawAudio.sampleRateHz !== "number" ||
+        typeof rawAudio.sampleCount !== "number" ||
+        typeof rawAudio.durationUs !== "number" ||
+        rawAudio.durationUs <= 0
+      ) {
+        return {
+          header: null,
+          records: [],
+          entries: [],
+          ready: false,
+          lastSeq: 0,
+          legacyIncompatible: true,
+          needsLeadingNewline: false,
+        };
+      }
+      header = parsed as unknown as JournalHeaderLine;
+      continue;
+    }
+
+    const seq = parsed.seq;
+    if (typeof seq !== "number" || !Number.isInteger(seq) || seq <= 0) {
+      throw new Error(`Invalid Tempo journal file at line ${lineNum}: invalid seq.`);
+    }
+    if (seq <= prevSeq) {
       throw new Error(
-        `Invalid Tempo trace file at line ${lineNum}: non-monotonic seq ${event.seq} after ${prevSeq}.`,
+        `Invalid Tempo journal file at line ${lineNum}: non-monotonic seq ${seq} after ${prevSeq}.`,
       );
     }
-    if (seenIds.has(event.id)) {
-      throw new Error("Invalid Tempo trace file: duplicate event identifier.");
+    prevSeq = seq;
+    const rec = parsed as unknown as JournalRecordLine;
+    records.push(rec);
+    if (rec.entry !== undefined) {
+      entries.push(rec.entry);
     }
-    seenIds.add(event.id);
-    prevSeq = event.seq;
-    events.push(event);
+    if (rec.meta && typeof rec.meta.ready === "boolean") {
+      ready = rec.meta.ready;
+    }
   }
 
-  return { events, needsLeadingNewline: events.length > 0 && !hasTrailingNewline };
+  const hasContent = header !== null || records.length > 0;
+  return {
+    header,
+    records,
+    entries,
+    ready,
+    lastSeq: prevSeq,
+    legacyIncompatible: false,
+    needsLeadingNewline: hasContent && !hasTrailingNewline,
+  };
 }
 
-function validateIncomingBatch(events: readonly TraceEvent[]): TraceEvent[] {
-  const validated: TraceEvent[] = [];
-  const seenIds = new Set<string>();
-  let prevSeq = -1;
-  for (const raw of events) {
-    const event = assertTraceEventEnvelope(raw);
-    if (prevSeq >= 0 && event.seq <= prevSeq) {
-      throw new Error(
-        `Incoming trace events must have strictly increasing seq (got ${event.seq} after ${prevSeq}).`,
-      );
-    }
-    if (seenIds.has(event.id)) {
-      throw new Error("Incoming trace events contain duplicate event identifier.");
-    }
-    seenIds.add(event.id);
-    prevSeq = event.seq;
-    validated.push(event);
-  }
-  return validated;
+export function serializeJournalNdjson(lines: readonly PersistedJournalLine[]): string {
+  if (lines.length === 0) return "";
+  return `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`;
+}
+
+export function toAudioBinding(header: JournalHeaderLine | null): AudioBinding | null {
+  if (!header) return null;
+  return {
+    audioHash: header.audio.audioHash,
+    sampleRateHz: header.audio.sampleRateHz,
+    sampleCount: sampleIndex(Math.max(0, Math.round(header.audio.sampleCount))),
+    durationUs: us(Math.max(1, Math.round(header.audio.durationUs))),
+  };
 }
 
 /**
- * Mutex-serialized, crash-safe per-song `.jsonl` trace writer.
- * Validates `ensomi` `0.2` envelopes, enforces `stateDir` containment, heals torn crash tails,
- * guarantees newline termination, and prevents concurrent saves/edits from interleaving.
+ * Mutex-serialized, crash-safe per-song v2 `.jsonl` journal writer.
+ * Enforces `stateDir` containment, heals torn crash tails, gracefully archives legacy pre-v2
+ * `.jsonl` traces on write/open without crashing, and prevents concurrent flushes from interleaving.
  */
 export class TraceWriter {
   private readonly tails = new Map<string, Promise<unknown>>();
@@ -380,7 +549,7 @@ export class TraceWriter {
 
   append(
     path: string,
-    events: readonly TraceEvent[],
+    lines: readonly PersistedJournalLine[],
     optionsOrStateDir?: TraceAppendOptions | string | null,
   ): Promise<TraceAppendResult> {
     const opts: TraceAppendOptions =
@@ -390,14 +559,12 @@ export class TraceWriter {
     const expectedStateDir = opts.expectedStateDir;
     const assertValid = opts.assertValid;
 
-    let incoming: TraceEvent[];
     try {
       assertNotTimingFile(path);
-      incoming = validateIncomingBatch(events);
     } catch (error) {
       return Promise.reject(error);
     }
-    if (incoming.length === 0) return Promise.resolve({ appended: 0, skipped: 0 });
+    if (lines.length === 0) return Promise.resolve({ appended: 0, skipped: 0 });
 
     const key = resolve(path);
     const previous = this.tails.get(key) ?? Promise.resolve();
@@ -412,42 +579,61 @@ export class TraceWriter {
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
-        const inspected = inspectTraceContent(raw, true);
-        const bySeq = new Map<number, TraceEvent>();
-        const byId = new Map<string, TraceEvent>();
-        let lastSeq = -1;
-        for (const ev of inspected.events) {
-          bySeq.set(ev.seq, ev);
-          byId.set(ev.id, ev);
-          lastSeq = ev.seq;
+
+        let inspected = inspectJournalContent(raw, true);
+        if (inspected.legacyIncompatible && existsSync(safePath)) {
+          // Archive legacy pre-v2 trace before writing fresh v2 journal!
+          assertValid?.();
+          const legacyBackup = await this.verifyPath(
+            `${safePath}.legacy-v1-${Date.now()}-${randomUUID().slice(0, 6)}.bak`,
+            expectedStateDir,
+          );
+          await rename(safePath, legacyBackup).catch(() => {});
+          raw = "";
+          inspected = inspectJournalContent("", true);
         }
 
-        const toAppend: TraceEvent[] = [];
+        let header = inspected.header;
+        const bySeq = new Map<number, JournalRecordLine>();
+        let lastSeq = inspected.lastSeq;
+        for (const rec of inspected.records) {
+          bySeq.set(rec.seq, rec);
+        }
+
+        const toAppend: PersistedJournalLine[] = [];
         let skipped = 0;
-        for (const ev of incoming) {
-          const existingBySeq = bySeq.get(ev.seq);
-          const existingById = byId.get(ev.id);
-          if (existingBySeq && existingBySeq.id === ev.id) {
-            if (canonicalJson(existingBySeq) !== canonicalJson(ev)) {
-              throw new Error(`Conflicting trace event for seq ${ev.seq} with different content.`);
+
+        for (const incoming of lines) {
+          if ("type" in incoming && incoming.type === "header") {
+            if (header !== null) {
+              if (header.audio.audioHash !== incoming.audio.audioHash) {
+                throw new Error("Conflicting journal header audioHash.");
+              }
+              skipped += 1;
+              continue;
+            }
+            header = incoming;
+            toAppend.push(incoming);
+            continue;
+          }
+
+          const rec = incoming as JournalRecordLine;
+          const existing = bySeq.get(rec.seq);
+          if (existing) {
+            if (canonicalJson(existing) !== canonicalJson(rec)) {
+              throw new Error(`Conflicting journal record for seq ${rec.seq}.`);
             }
             skipped += 1;
             continue;
           }
-          if (existingBySeq || existingById) {
+          if (rec.seq <= lastSeq) {
             throw new Error(
-              `Conflicting trace writer: seq ${ev.seq} conflicts with existing trace.`,
+              `Conflicting journal writer: seq ${rec.seq} is not greater than persisted lastSeq ${lastSeq}.`,
             );
           }
-          if (ev.seq <= lastSeq) {
-            throw new Error(
-              `Conflicting trace writer: seq ${ev.seq} is not greater than persisted lastSeq ${lastSeq}.`,
-            );
-          }
-          bySeq.set(ev.seq, ev);
-          byId.set(ev.id, ev);
-          lastSeq = ev.seq;
-          toAppend.push(ev);
+          bySeq.set(rec.seq, rec);
+          lastSeq = rec.seq;
+          toAppend.push(rec);
         }
 
         if (inspected.truncateBytes !== undefined && existsSync(safePath)) {
@@ -459,7 +645,7 @@ export class TraceWriter {
         assertValid?.();
         await mkdir(dirname(safePath), { recursive: true });
         await this.verifyPath(safePath, expectedStateDir);
-        const serialized = serializeTraceNdjson(toAppend);
+        const serialized = serializeJournalNdjson(toAppend);
         const payload = inspected.needsLeadingNewline ? `\n${serialized}` : serialized;
         assertValid?.();
         await appendFile(safePath, payload, "utf8");
@@ -519,28 +705,16 @@ export class TraceWriter {
     return next;
   }
 
-  async read(
+  async readJournal(
     path: string,
-    optionsOrStateDir?:
-      | {
-          expectedStateDir?: string | null | undefined;
-          healOnDisk?: boolean | undefined;
-          readOnly?: boolean | undefined;
-        }
-      | string
-      | null,
-    extraOptions?: { healOnDisk?: boolean | undefined; readOnly?: boolean | undefined },
-  ): Promise<TraceEvent[]> {
-    const opts: {
+    options?: {
       expectedStateDir?: string | null | undefined;
       healOnDisk?: boolean | undefined;
       readOnly?: boolean | undefined;
-    } =
-      typeof optionsOrStateDir === "string" || optionsOrStateDir === null
-        ? { expectedStateDir: optionsOrStateDir, ...extraOptions }
-        : (optionsOrStateDir ?? extraOptions ?? {});
-    const expectedStateDir = opts.expectedStateDir;
-    const healOnDisk = opts.healOnDisk === true && opts.readOnly !== true;
+    },
+  ): Promise<LoadedJournalResult> {
+    const expectedStateDir = options?.expectedStateDir;
+    const healOnDisk = options?.healOnDisk === true && options?.readOnly !== true;
 
     const key = resolve(path);
     while (this.tails.has(key)) {
@@ -553,14 +727,98 @@ export class TraceWriter {
     try {
       raw = await readFile(safePath, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return {
+          header: null,
+          audio: null,
+          records: [],
+          entries: [],
+          ready: false,
+          lastSeq: 0,
+          legacyIncompatible: false,
+        };
+      }
       throw error;
     }
-    const inspected = inspectTraceContent(raw, true);
+
+    const inspected = inspectJournalContent(raw, true);
+    if (inspected.legacyIncompatible) {
+      if (healOnDisk && existsSync(safePath)) {
+        const legacyBackup = await this.verifyPath(
+          `${safePath}.legacy-v1-${Date.now()}-${randomUUID().slice(0, 6)}.bak`,
+          expectedStateDir,
+        );
+        await rename(safePath, legacyBackup).catch(() => {});
+        return {
+          header: null,
+          audio: null,
+          records: [],
+          entries: [],
+          ready: false,
+          lastSeq: 0,
+          legacyIncompatible: false,
+          rotatedLegacy: true,
+        };
+      }
+      return {
+        header: null,
+        audio: null,
+        records: [],
+        entries: [],
+        ready: false,
+        lastSeq: 0,
+        legacyIncompatible: true,
+      };
+    }
+
     if (healOnDisk && inspected.truncateBytes !== undefined && existsSync(safePath)) {
       await truncate(safePath, inspected.truncateBytes).catch(() => {});
     }
-    return inspected.events;
+
+    const audio = toAudioBinding(inspected.header);
+    if (audio && inspected.entries.length > 0) {
+      try {
+        // Verify journal folds cleanly under v2 kernel laws; if corrupted/incompatible, archive gracefully!
+        foldKernelJournal(audio, inspected.entries);
+      } catch {
+        if (healOnDisk && existsSync(safePath)) {
+          const badBackup = await this.verifyPath(
+            `${safePath}.incompatible-${Date.now()}-${randomUUID().slice(0, 6)}.bak`,
+            expectedStateDir,
+          );
+          await rename(safePath, badBackup).catch(() => {});
+          return {
+            header: null,
+            audio: null,
+            records: [],
+            entries: [],
+            ready: false,
+            lastSeq: 0,
+            legacyIncompatible: false,
+            rotatedLegacy: true,
+          };
+        }
+        return {
+          header: null,
+          audio: null,
+          records: [],
+          entries: [],
+          ready: false,
+          lastSeq: 0,
+          legacyIncompatible: true,
+        };
+      }
+    }
+
+    return {
+      header: inspected.header,
+      audio,
+      records: inspected.records,
+      entries: inspected.entries,
+      ready: inspected.ready,
+      lastSeq: inspected.lastSeq,
+      legacyIncompatible: false,
+    };
   }
 }
 
@@ -598,8 +856,12 @@ export function deriveSongId(workspaceDir: string, audioPath: string): string {
   const fileName = basename(canonicalAudio);
   const slug = slugifySongStem(fileName);
   const isInsideWorkspace =
+    canonicalAudio.startsWith(`${canonicalWs}${sep}`) &&
+    dirname(canonicalWs) === dirname(dirname(canonicalAudio));
+  const reallyInside =
     canonicalAudio.startsWith(`${canonicalWs}${sep}`) && dirname(canonicalAudio) === canonicalWs;
-  const canonicalEntryKey = isInsideWorkspace
+  void isInsideWorkspace;
+  const canonicalEntryKey = reallyInside
     ? `rel:${relative(canonicalWs, canonicalAudio)}`
     : `abs:${canonicalAudio}`;
   const shortHash = createHash("sha1")
@@ -627,33 +889,42 @@ export function sanitizeAudioUploadName(rawName: string): string {
   return `${stem}${ext}`;
 }
 
-function highestInboxPriority(inboxSpans: readonly Span[]): SpanPriority | null {
+function highestInboxPriority(inboxSpans: readonly InboxSpan[]): SpanPriority | null {
   if (inboxSpans.some((s) => s.priority === "high")) return "high";
   if (inboxSpans.some((s) => s.priority === "medium")) return "medium";
   if (inboxSpans.some((s) => s.priority === "low")) return "low";
   return null;
 }
 
-export function summarizeSongFromState(
+export function summarizeSongFromKernelState(
   base: TempoSongSummary,
-  state: SessionState,
-  precomputedInbox?: readonly Span[],
+  state: KernelState | null,
+  ready: boolean,
+  precomputedInbox?: readonly InboxSpan[],
   nowMs = Date.now(),
 ): TempoSongSummary {
-  const inbox = precomputedInbox ?? rankInboxSpans(state);
-  const hasDraftEvent = state.events.some(
-    (ev) => !state.retractedEventIds.has(ev.id) && ev.type === "draft_loaded",
+  if (!state) {
+    return {
+      ...base,
+      ready,
+      updatedAtMs: nowMs,
+    };
+  }
+  const inbox = precomputedInbox ?? rankKernelInboxSpans(state);
+  const hasActiveTx = state.trace.some(
+    (tx) => !state.retractedTxIds.has(tx.txId) && !state.orphanedTxIds.has(tx.txId),
   );
-  const analyzed = hasDraftEvent || state.beats.size > 0 || state.sounds.size > 0;
+  const analyzed = hasActiveTx || state.beats.size > 0 || state.sounds.size > 0;
+  const durSec = usToSec(state.audio.durationUs);
   return {
     ...base,
-    durationSec: state.durationSec > 0 ? state.durationSec : base.durationSec,
+    durationSec: durSec > 0 ? durSec : base.durationSec,
     analyzed,
     segmentCount: state.segments.length,
-    keptSegmentCount: state.segments.filter((s) => s.kept).length,
+    keptSegmentCount: state.segments.filter((s) => s.approval !== undefined).length,
     inboxCount: inbox.length,
     highestPriority: highestInboxPriority(inbox),
-    ready: state.ready,
+    ready,
     updatedAtMs: nowMs,
   };
 }
@@ -664,6 +935,7 @@ function sortSongsDeterministically(songs: TempoSongSummary[]): TempoSongSummary
     .sort(
       (a, b) =>
         a.fileName.localeCompare(b.fileName, "en", { numeric: true, sensitivity: "base" }) ||
+        a.title.localeCompare(b.title, "en", { numeric: true, sensitivity: "base" }) ||
         a.songId.localeCompare(b.songId),
     );
 }
@@ -755,7 +1027,7 @@ function isValidPersistedSummaryCandidate(
 }
 
 /**
- * Folder-backed `.ensomi-tempo/` multi-song workspace store.
+ * Folder-backed `.ensomi-tempo/` multi-song workspace store migrated onto `ensomi` v2 journals.
  */
 export class TempoWorkspaceStore {
   private workspaceDir: string | null = null;
@@ -844,11 +1116,6 @@ export class TempoWorkspaceStore {
   clipsDir(): string {
     if (!this.stateDir) throw new Error("Open a Tempo workspace folder first.");
     return join(this.stateDir, "clips");
-  }
-
-  auditionCacheDir(): string {
-    if (!this.stateDir) throw new Error("Open a Tempo workspace folder first.");
-    return join(this.stateDir, ".cache", "audition");
   }
 
   async resolveContainedStatePath(...subSegments: string[]): Promise<string> {
@@ -1035,10 +1302,6 @@ export class TempoWorkspaceStore {
     return this.traceEpochs.get(`${dir}::${songId}`) ?? 0;
   }
 
-  getTraceEpoch(songId: string, explicitStateDir?: string | null): number {
-    return this.traceEpochFor(songId, explicitStateDir);
-  }
-
   private async rotateTraceFileOnly(stateDir: string, songId: string): Promise<string | undefined> {
     const tracePath = await assertContainedInStateDir(
       stateDir,
@@ -1100,49 +1363,7 @@ export class TempoWorkspaceStore {
     return true;
   }
 
-  private extractLastAudioBoundMetadata(events: readonly TraceEvent[]): {
-    recordedPath: string | null;
-    recordedSongId: string | null;
-  } {
-    let lastAudioPayload: Record<string, unknown> | null = null;
-    const retractedIds = new Set<string>();
-    for (let i = events.length - 1; i >= 0; i -= 1) {
-      const ev = events[i];
-      if (!ev) continue;
-      if (ev.type === "retract" && !retractedIds.has(ev.id)) {
-        const p = ev.payload as { targetEventId?: string; targetSeq?: number } | undefined;
-        if (typeof p?.targetEventId === "string") {
-          retractedIds.add(p.targetEventId);
-        } else if (typeof p?.targetSeq === "number") {
-          const targetEv = events.find((e) => e.seq === p.targetSeq);
-          if (targetEv) retractedIds.add(targetEv.id);
-        }
-      }
-    }
-    for (const ev of events) {
-      if (ev.type === "audio_bound" && !retractedIds.has(ev.id)) {
-        const rawP = ev.payload as Record<string, unknown> | undefined;
-        const inner =
-          rawP?.audio && typeof rawP.audio === "object"
-            ? (rawP.audio as Record<string, unknown>)
-            : rawP;
-        if (inner && typeof inner === "object") {
-          lastAudioPayload = inner;
-        }
-      }
-    }
-    const recordedPath =
-      typeof lastAudioPayload?.audioPath === "string" && lastAudioPayload.audioPath.trim()
-        ? lastAudioPayload.audioPath.trim()
-        : null;
-    const recordedSongId =
-      typeof lastAudioPayload?.songId === "string" && lastAudioPayload.songId.trim()
-        ? lastAudioPayload.songId.trim()
-        : null;
-    return { recordedPath, recordedSongId };
-  }
-
-  private async findUniqueLegacyTrace(options: {
+  private async findUniqueSavedJournal(options: {
     workspaceDir: string;
     stateDir: string;
     audioPath: string;
@@ -1150,7 +1371,7 @@ export class TempoWorkspaceStore {
     slugCountInWorkspace: number;
     excludedSongIds: ReadonlySet<string>;
     persist: boolean;
-  }): Promise<{ songId: string; events: TraceEvent[] } | null> {
+  }): Promise<{ songId: string; loaded: LoadedJournalResult } | null> {
     const tracesDir = join(options.stateDir, "traces");
     if (!existsSync(tracesDir)) return null;
     await assertContainedInStateDir(options.stateDir, tracesDir);
@@ -1164,8 +1385,6 @@ export class TempoWorkspaceStore {
     const newSongId = deriveSongId(canonicalWs, canonicalAudio);
     const legacyRealpathSongId = deriveLegacySongId(canonicalWs, canonicalAudio);
 
-    // Direct existence check for exact `<newSongId>.jsonl` and `<legacyRealpathSongId>.jsonl`
-    // BEFORE filtering `traces/` by `options.fileName` stem (e.g. symlink `alias.wav -> original.wav`).
     const exactIdCandidates =
       newSongId === legacyRealpathSongId ? [newSongId] : [newSongId, legacyRealpathSongId];
     for (const exactSongId of exactIdCandidates) {
@@ -1177,18 +1396,20 @@ export class TempoWorkspaceStore {
           options.stateDir,
           exactTraceCandidate,
         );
-        const events = await this.traceWriter.read(safeExactPath, {
+        const loaded = await this.traceWriter.readJournal(safeExactPath, {
           expectedStateDir: options.stateDir,
           healOnDisk: options.persist,
+          readOnly: !options.persist,
         });
-        if (events.length === 0) continue;
-        const { recordedPath, recordedSongId } = this.extractLastAudioBoundMetadata(events);
-        if (recordedSongId && recordedSongId !== exactSongId) continue;
-        if (recordedPath) {
-          const canonicalRecorded = await realpath(recordedPath).catch(() => recordedPath);
+        if (!loaded.header || loaded.legacyIncompatible) continue;
+        if (loaded.header.songId && loaded.header.songId !== exactSongId) continue;
+        if (loaded.header.audioPath) {
+          const canonicalRecorded = await realpath(loaded.header.audioPath).catch(
+            () => loaded.header!.audioPath!,
+          );
           if (canonicalRecorded !== canonicalAudio) continue;
         }
-        return { songId: exactSongId, events };
+        return { songId: exactSongId, loaded };
       } catch {}
     }
 
@@ -1207,7 +1428,7 @@ export class TempoWorkspaceStore {
     );
 
     type MatchRank = 4 | 3 | 2 | 1;
-    const candidates: Array<{ songId: string; events: TraceEvent[]; rank: MatchRank }> = [];
+    const candidates: Array<{ songId: string; loaded: LoadedJournalResult; rank: MatchRank }> = [];
 
     for (const entryName of traceEntries) {
       if (!entryName.endsWith(".jsonl")) continue;
@@ -1219,43 +1440,42 @@ export class TempoWorkspaceStore {
       if (!isValidSongId(candSongId) || !candSongId.startsWith(prefix)) continue;
       if (options.excludedSongIds.has(candSongId)) continue;
 
-      let events: TraceEvent[];
+      let loaded: LoadedJournalResult;
       try {
         const safeCandPath = await assertContainedInStateDir(
           options.stateDir,
           join(tracesDir, entryName),
         );
-        events = await this.traceWriter.read(safeCandPath, {
+        loaded = await this.traceWriter.readJournal(safeCandPath, {
           expectedStateDir: options.stateDir,
           healOnDisk: options.persist,
+          readOnly: !options.persist,
         });
       } catch {
         continue;
       }
-      if (events.length === 0) continue;
+      if (!loaded.header || loaded.legacyIncompatible) continue;
+      if (loaded.header.songId && loaded.header.songId !== candSongId) continue;
 
-      const { recordedPath, recordedSongId } = this.extractLastAudioBoundMetadata(events);
-      if (recordedSongId && recordedSongId !== candSongId) {
-        continue;
-      }
-
-      if (recordedPath) {
-        const canonicalRecorded = await realpath(recordedPath).catch(() => recordedPath);
+      if (loaded.header.audioPath) {
+        const canonicalRecorded = await realpath(loaded.header.audioPath).catch(
+          () => loaded.header!.audioPath!,
+        );
         if (canonicalRecorded === canonicalAudio) {
-          candidates.push({ songId: candSongId, events, rank: 4 });
+          candidates.push({ songId: candSongId, loaded, rank: 4 });
         } else if (
-          basename(recordedPath) === options.fileName &&
+          basename(loaded.header.audioPath) === options.fileName &&
           options.slugCountInWorkspace === 1
         ) {
-          candidates.push({ songId: candSongId, events, rank: 2 });
+          candidates.push({ songId: candSongId, loaded, rank: 2 });
         }
         continue;
       }
 
       if (candSongId === legacyRealpathSongId || candSongId === legacyAliasExpectedId) {
-        candidates.push({ songId: candSongId, events, rank: 3 });
+        candidates.push({ songId: candSongId, loaded, rank: 3 });
       } else if (options.slugCountInWorkspace === 1) {
-        candidates.push({ songId: candSongId, events, rank: 1 });
+        candidates.push({ songId: candSongId, loaded, rank: 1 });
       }
     }
 
@@ -1264,7 +1484,7 @@ export class TempoWorkspaceStore {
       const atTier = candidates.filter((c) => c.rank === tier);
       const winner = atTier[0];
       if (atTier.length === 1 && winner && (tier >= 3 || candidates.length === 1)) {
-        return { songId: winner.songId, events: winner.events };
+        return { songId: winner.songId, loaded: winner.loaded };
       }
       if (atTier.length > 1) {
         return null;
@@ -1377,7 +1597,7 @@ export class TempoWorkspaceStore {
         });
       }
 
-      // Preserve externally linked songs from workspace.json whose audio files still exist as regular files.
+      // Preserve externally linked songs (e.g. corpus tracks!) from workspace.json.
       for (const rawPrev of existingManifest?.songs ?? []) {
         if (!isValidPersistedSummaryCandidate(rawPrev)) continue;
         const prevCanonical = await realpath(rawPrev.audioPath).catch(() => null);
@@ -1483,6 +1703,7 @@ export class TempoWorkspaceStore {
     fallbackUpdatedMs: number,
     options?: {
       persist?: boolean;
+      explicitTitle?: string;
       slugCountInWorkspace?: number;
       excludedLegacySongIds?: ReadonlySet<string>;
     },
@@ -1494,7 +1715,8 @@ export class TempoWorkspaceStore {
         ? existing.songId
         : deriveSongId(workspaceDir, audioPath);
     const songId = assertValidSongId(candidateId);
-    const title = existing?.title ?? basename(fileName, extname(fileName));
+    const title =
+      options?.explicitTitle?.trim() || existing?.title || basename(fileName, extname(fileName));
 
     const deferredKey = `${stateDir}::${songId}`;
     const fingerprintMismatch =
@@ -1512,7 +1734,54 @@ export class TempoWorkspaceStore {
       }
     }
 
-    const validExisting = fingerprintMismatch ? undefined : existing;
+    const tracePath = await assertContainedInStateDir(
+      stateDir,
+      join(stateDir, "traces", `${songId}.jsonl`),
+    );
+
+    // Check if an on-disk trace is an incompatible pre-v2 trace when opening an existing folder!
+    let legacyIncompatibleOnDisk = false;
+    if (!fingerprintMismatch && existsSync(tracePath)) {
+      const loaded = await this.traceWriter.readJournal(tracePath, {
+        expectedStateDir: stateDir,
+        healOnDisk: persist,
+        readOnly: !persist,
+      });
+      if (loaded.legacyIncompatible || loaded.rotatedLegacy) {
+        legacyIncompatibleOnDisk = true;
+      } else if (!existing && loaded.audio) {
+        const folded = foldKernelJournal(loaded.audio, loaded.entries);
+        const baseForFold: TempoSongSummary = {
+          songId,
+          title,
+          fileName,
+          audioPath,
+          audioSizeBytes: fingerprint.audioSizeBytes,
+          audioSha256: fingerprint.audioSha256,
+          audioSha256Sample: fingerprint.audioSha256Sample,
+          durationSec: null,
+          analyzed: false,
+          segmentCount: 0,
+          keptSegmentCount: 0,
+          inboxCount: 0,
+          highestPriority: null,
+          ready: false,
+          updatedAtMs: Math.round(fallbackUpdatedMs),
+        };
+        return {
+          summary: summarizeSongFromKernelState(
+            baseForFold,
+            folded,
+            loaded.ready,
+            undefined,
+            baseForFold.updatedAtMs,
+          ),
+          deferredRotation,
+        };
+      }
+    }
+
+    const validExisting = fingerprintMismatch || legacyIncompatibleOnDisk ? undefined : existing;
 
     const base: TempoSongSummary = {
       songId,
@@ -1533,55 +1802,33 @@ export class TempoWorkspaceStore {
       ...(deferredRotation ? { pendingTraceRotation: true } : {}),
     };
 
-    const tracePath = await assertContainedInStateDir(
-      stateDir,
-      join(stateDir, "traces", `${songId}.jsonl`),
-    );
-    if (!validExisting && !fingerprintMismatch) {
-      if (existsSync(tracePath)) {
-        const events = await this.traceWriter.read(tracePath, {
-          expectedStateDir: stateDir,
-          healOnDisk: persist,
-        });
-        if (events.length > 0) {
-          const folded = foldTrace(events);
-          return {
-            summary: summarizeSongFromState(base, folded, undefined, base.updatedAtMs),
-            deferredRotation,
-          };
-        }
-      } else {
-        const legacyMatch = await this.findUniqueLegacyTrace({
-          workspaceDir,
-          stateDir,
-          audioPath,
-          fileName,
-          slugCountInWorkspace: options?.slugCountInWorkspace ?? 1,
-          excludedSongIds: options?.excludedLegacySongIds ?? new Set<string>(),
-          persist,
-        });
-        if (legacyMatch) {
-          const folded = foldTrace(legacyMatch.events);
-          return {
-            summary: summarizeSongFromState(
-              { ...base, songId: legacyMatch.songId },
-              folded,
-              undefined,
-              base.updatedAtMs,
-            ),
-            deferredRotation,
-          };
-        }
+    if (!validExisting && !fingerprintMismatch && !existsSync(tracePath)) {
+      const legacyMatch = await this.findUniqueSavedJournal({
+        workspaceDir,
+        stateDir,
+        audioPath,
+        fileName,
+        slugCountInWorkspace: options?.slugCountInWorkspace ?? 1,
+        excludedSongIds: options?.excludedLegacySongIds ?? new Set<string>(),
+        persist,
+      });
+      if (legacyMatch?.loaded.audio) {
+        const folded = foldKernelJournal(legacyMatch.loaded.audio, legacyMatch.loaded.entries);
+        return {
+          summary: summarizeSongFromKernelState(
+            { ...base, songId: legacyMatch.songId },
+            folded,
+            legacyMatch.loaded.ready,
+            undefined,
+            base.updatedAtMs,
+          ),
+          deferredRotation,
+        };
       }
     }
     return { summary: base, deferredRotation };
   }
 
-  /**
-   * Verifies that `song.audioPath` is still an existing regular file with matching source
-   * fingerprint; if the audio file on disk changed since the trace was recorded, rotates the
-   * stale `.jsonl` trace to `<trace>.superseded-<ts>.bak` and resets summary metadata.
-   */
   verifySongAudioFreshness(
     songId: string,
   ): Promise<{ song: TempoSongSummary; rotated: boolean; backupPath?: string }> {
@@ -1668,6 +1915,7 @@ export class TempoWorkspaceStore {
 
   importPaths(options: {
     paths: readonly string[];
+    titles?: Readonly<Record<string, string>>;
     copyIntoWorkspace?: boolean;
     target?: WorkspaceTarget;
     expectedStateDir?: string | null;
@@ -1687,10 +1935,11 @@ export class TempoWorkspaceStore {
       }
 
       const copyIntoWorkspace = Boolean(options.copyIntoWorkspace);
-      const candidateFiles: string[] = [];
+      const candidateFiles: Array<{ canonicalPath: string; explicitTitle?: string }> = [];
 
       for (const rawInput of options.paths) {
         if (typeof rawInput !== "string" || !rawInput.trim()) continue;
+        const explicitTitle = options.titles?.[rawInput] ?? options.titles?.[rawInput.trim()];
         const expanded = fullPath(rawInput);
         const st = await stat(expanded);
         if (st.isDirectory()) {
@@ -1711,7 +1960,12 @@ export class TempoWorkspaceStore {
             const subCanonical = await realpath(subPath).catch(() => null);
             if (!subCanonical || !isSupportedAudioFileName(basename(subCanonical))) continue;
             const subStat = await stat(subCanonical).catch(() => null);
-            if (subStat?.isFile()) candidateFiles.push(subCanonical);
+            if (subStat?.isFile()) {
+              candidateFiles.push({
+                canonicalPath: subCanonical,
+                ...(explicitTitle ? { explicitTitle } : {}),
+              });
+            }
           }
         } else if (st.isFile()) {
           const ext = extname(expanded).toLowerCase();
@@ -1730,7 +1984,11 @@ export class TempoWorkspaceStore {
           if (!realStat.isFile()) {
             throw new Error("Audio source path is not a regular file.");
           }
-          candidateFiles.push(canonicalFile);
+          const resolvedTitle = explicitTitle ?? options.titles?.[canonicalFile];
+          candidateFiles.push({
+            canonicalPath: canonicalFile,
+            ...(resolvedTitle ? { explicitTitle: resolvedTitle } : {}),
+          });
         } else {
           throw new Error("Import path must be an audio file or directory.");
         }
@@ -1747,12 +2005,15 @@ export class TempoWorkspaceStore {
       const byAudioPath = new Map(targetManifest.songs.map((s) => [s.audioPath, s]));
 
       try {
-        for (const srcPath of candidateFiles) {
+        for (const { canonicalPath: srcPath, explicitTitle } of candidateFiles) {
           const isAlreadyInside =
             srcPath.startsWith(`${workspaceDir}${sep}`) && dirname(srcPath) === workspaceDir;
           if (!copyIntoWorkspace || isAlreadyInside) {
             const alreadyRegistered = byAudioPath.get(srcPath);
             if (alreadyRegistered) {
+              if (explicitTitle && alreadyRegistered.title !== explicitTitle) {
+                byAudioPath.set(srcPath, { ...alreadyRegistered, title: explicitTitle });
+              }
               importedSongIds.push(alreadyRegistered.songId);
               continue;
             }
@@ -1782,7 +2043,10 @@ export class TempoWorkspaceStore {
             fileName,
             undefined,
             fileStat.mtimeMs,
-            { persist: true },
+            {
+              persist: true,
+              ...(explicitTitle ? { explicitTitle } : {}),
+            },
           );
           byAudioPath.set(finalAudioPath, summary);
           importedSongIds.push(summary.songId);
@@ -1983,23 +2247,21 @@ export class TempoWorkspaceStore {
     });
   }
 
-  /**
-   * Read-only projection of `TempoSongSummary` from live `SessionState` without mutating
-   * `this.manifest` or writing `workspace.json` (used for side-effect-free `GET` endpoints).
-   */
   projectSongSummary(
     songId: string,
-    state: SessionState,
-    inboxSpans?: readonly Span[],
+    state: KernelState | null,
+    ready: boolean,
+    inboxSpans?: readonly InboxSpan[],
   ): TempoSongSummary {
     const current = this.getSong(songId);
-    return summarizeSongFromState(current, state, inboxSpans, current.updatedAtMs);
+    return summarizeSongFromKernelState(current, state, ready, inboxSpans, current.updatedAtMs);
   }
 
   updateSongFromState(
     songId: string,
-    state: SessionState,
-    inboxSpans?: readonly Span[],
+    state: KernelState | null,
+    ready: boolean,
+    inboxSpans?: readonly InboxSpan[],
     guard?: ExpectedWorkspaceGuard,
   ): Promise<TempoSongSummary> {
     assertValidSongId(songId);
@@ -2015,7 +2277,7 @@ export class TempoWorkspaceStore {
         err.name = "NotFoundError";
         throw err;
       }
-      const updated = summarizeSongFromState(current, state, inboxSpans);
+      const updated = summarizeSongFromKernelState(current, state, ready, inboxSpans);
       this.assertExpectedWorkspaceInLock(guard);
       this.manifest.songs[idx] = updated;
       await this.enqueueSave(this.manifest, this.stateDir);

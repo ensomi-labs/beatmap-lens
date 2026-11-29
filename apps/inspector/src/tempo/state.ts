@@ -1,23 +1,24 @@
+import type { SegmentRegime, SnapRole } from "ensomi";
 import type {
-  Beat,
-  OfferScopeKind,
-  PatchOffer,
-  Range,
-  Segment,
-  SegmentRegime,
-  SnapFamily,
-  SnapRole,
-} from "ensomi";
-import type { AuditionFilter } from "./client";
+  AuditionFilter,
+  SoundAuditionMode,
+  SoundVersionKind,
+  TempoBeatView,
+  TempoPulseOfferView,
+  TempoSegmentView,
+  TimeSpan,
+} from "./client";
 
 export type TempoSubMode = "edit" | "audition";
 export type StageVisualMode = "wave" | "spec" | "both";
+export type SoundBarFocus = "start" | "end";
 
 export type TempoSelection =
   | { kind: "none" }
   | { kind: "beat"; id: string }
   | { kind: "unbeat"; id: string }
-  | { kind: "sound"; id: string }
+  | { kind: "sound"; id: string; bar?: SoundBarFocus }
+  | { kind: "boundary"; id: string }
   | { kind: "segment"; id: string }
   | { kind: "range"; t0: number; t1: number };
 
@@ -28,24 +29,32 @@ export const SNAP_ROLE_LABELS: Record<SnapRole, string> = {
   release: "Release",
 };
 
-export const SNAP_FAMILY_LABELS: Record<SnapFamily, string> = {
-  percussion: "Percussion",
-  piano_keys: "Keys",
-  strings_winds: "Strings",
-  vocal: "Vocal",
-  bass_synth: "Bass",
-  other: "Mix",
-};
-
 export const SEGMENT_REGIME_LABELS: Record<SegmentRegime, string> = {
   auto: "Auto",
   free: "Free",
   break: "Break",
 };
 
-export const OFFER_SCOPE_LABELS: Record<OfferScopeKind, string> = {
+export const SOUND_VERSION_KIND_LABELS: Record<SoundVersionKind, string> = {
+  single: "Single layer",
+  compound: "Compound",
+  chord_split: "Chord voices",
+  contrastive_span: "Contrastive",
+  residual_complement: "Residual",
+};
+
+export const SOUND_AUDITION_OPTIONS: readonly {
+  readonly id: SoundAuditionMode;
+  readonly label: string;
+  readonly title: string;
+}[] = [
+  { id: "solo", label: "Solo", title: "Isolated candidate sound layer" },
+  { id: "residual", label: "Residual", title: "Mix minus candidate (verify subtraction)" },
+  { id: "mix", label: "Mix", title: "Original mix slice over candidate span" },
+];
+
+export const OFFER_SCOPE_LABELS: Record<"local" | "cross_region", string> = {
   local: "Local",
-  forward: "Forward",
   cross_region: "Cross-section",
 };
 
@@ -109,7 +118,7 @@ export function formatSignedMs(ms: number, decimals = 1): string {
 }
 
 /**
- * Zoom-scaled capture radius in seconds for standalone `apply_unbeat_cue`:
+ * Zoom-scaled capture radius in seconds for `placeUnbeat`:
  * `[15 ms, 35 ms]` when stopped (`6 * view.msPerPx / 1000`), and `35 ms` during live playback taps.
  */
 export function computeUnbeatCaptureRadiusSec(msPerPx: number, isLivePlaying: boolean): number {
@@ -118,7 +127,7 @@ export function computeUnbeatCaptureRadiusSec(msPerPx: number, isLivePlaying: bo
 }
 
 const INTERNAL_UI_TOKEN_RE =
-  /\b(?:sk:[A-Za-z0-9_-]+|\d+:(?:edit|draft_loaded|offer_accept|offer_reject|audio_bound|retract|ready)_[A-Za-z0-9_-]+|(?:offer_b|seg|span|beat|snd|sound|unbeat|offer|batch|evt|snap|ub|kb)[_-][A-Za-z0-9_-]+|b[_-][A-Za-z0-9_-]{2,}|(?:audio_bound|draft_loaded|offer_batch|offer_accept|offer_reject|listen_effort|retract|signal|edit|ready)_\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
+  /\b(?:(?:beat|unbeat|sound|boundary|segment|span|offer|offer_group|offer_proposal|approval):[A-Za-z0-9_-]+|sk:[A-Za-z0-9_-]+|\d+:(?:edit|draft_loaded|offer_accept|offer_reject|audio_bound|retract|ready)_[A-Za-z0-9_-]+|(?:offer_b|seg|span|beat|snd|sound|unbeat|offer|batch|evt|snap|ub|kb|cand|ver|sgp|sgg|sgo|sgs|poff|pprop|pgrp)[_-][A-Za-z0-9_-]+|b[_-][A-Za-z0-9_-]{2,}|e\d+|(?:audio_bound|draft_loaded|offer_batch|offer_accept|offer_reject|listen_effort|retract|signal|edit|ready)_\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,64})\b/gi;
 
 /** Strips internal entity/trace identifiers so human-facing banners and conflict notes stay clean. */
 export function sanitizeUserFacingText(text: string): string {
@@ -138,19 +147,19 @@ export function sanitizeUserFacingText(text: string): string {
 }
 
 export interface DisplayOfferItem {
-  offer: PatchOffer;
+  offer: TempoPulseOfferView;
   optionLabel: string | null;
   scopeLabel: string;
   spanLabel: string;
 }
 
 /**
- * Filters offers to human-actionable `valid` and `stale` entries, sorts `valid` offers
+ * Filters pulse offers to human-actionable `valid` and `stale` entries, sorts `valid` offers
  * ahead of `stale` offers, and computes clean 1-based `Option X of Y` labels.
  */
-export function buildDisplayOffers(offers: readonly PatchOffer[]): DisplayOfferItem[] {
+export function buildDisplayOffers(offers: readonly TempoPulseOfferView[]): DisplayOfferItem[] {
   const actionable = offers.filter((o) => o.status === "valid" || o.status === "stale");
-  const byBatch = new Map<string, PatchOffer[]>();
+  const byBatch = new Map<string, TempoPulseOfferView[]>();
   for (const offer of actionable) {
     const list = byBatch.get(offer.batchId) ?? [];
     list.push(offer);
@@ -205,43 +214,40 @@ export function buildDisplayOffers(offers: readonly PatchOffer[]): DisplayOfferI
 
 export interface OfferBeatPreview {
   /** Resulting beats in ascending `timeSec` order if the offer were applied. */
-  previewBeats: Beat[];
+  previewBeats: TempoBeatView[];
   /** Beat IDs removed or moved away by the offer. */
   removedBeatIds: Set<string>;
   /** Candidate beats added or moved by the offer, in ascending `timeSec` order. */
-  candidateBeats: Beat[];
+  candidateBeats: TempoBeatView[];
 }
 
 /** Computes ghost/candidate beats for momentary `Alt` A/B visual and click comparison. */
 export function computeOfferBeatPreview(
-  currentBeats: readonly Beat[],
-  offer: PatchOffer | undefined,
+  currentBeats: readonly TempoBeatView[],
+  offer: TempoPulseOfferView | undefined,
 ): OfferBeatPreview | null {
   if (!offer) return null;
   const removedBeatIds = new Set<string>(offer.ops.removeBeatIds ?? []);
   const upserts = offer.ops.upsertBeats ?? [];
-  const map = new Map<string, Beat>();
+  const map = new Map<string, TempoBeatView>();
   for (const beat of currentBeats) {
     if (!removedBeatIds.has(beat.id)) {
       map.set(beat.id, beat);
     }
   }
 
-  const candidateBeats: Beat[] = [];
+  const candidateBeats: TempoBeatView[] = [];
   for (const raw of upserts) {
     const existing = currentBeats.find((b) => b.id === raw.id);
     if (existing && Math.abs(existing.timeSec - raw.timeSec) > 1e-6) {
       removedBeatIds.add(existing.id);
     }
-    const materialized: Beat = {
+    const materialized: TempoBeatView = {
       id: raw.id,
+      atUs: raw.atUs ?? Math.round(raw.timeSec * 1_000_000),
       timeSec: raw.timeSec,
-      source: raw.source ?? "offer",
-      revision: raw.revision ?? 1,
-      ...(raw.snapEventId !== undefined ? { snapEventId: raw.snapEventId } : {}),
-      ...(raw.snapFamily !== undefined ? { snapFamily: raw.snapFamily } : {}),
-      ...(raw.snapRole !== undefined ? { snapRole: raw.snapRole } : {}),
-      ...(raw.confidence !== undefined ? { confidence: raw.confidence } : {}),
+      source: "offer",
+      revision: 1,
     };
     map.set(materialized.id, materialized);
     candidateBeats.push(materialized);
@@ -258,9 +264,9 @@ export function computeOfferBeatPreview(
 
 /** Finds the segment containing `timeSec` (falling back to the last segment at track end). */
 export function findSegmentAtTime(
-  segments: readonly Segment[],
+  segments: readonly TempoSegmentView[],
   timeSec: number,
-): Segment | undefined {
+): TempoSegmentView | undefined {
   if (segments.length === 0) return undefined;
   for (const seg of segments) {
     if (timeSec >= seg.t0 && timeSec < seg.t1) return seg;
@@ -351,13 +357,13 @@ export class AuditionSliceCache {
 export function computeAuditionWindow(options: {
   durationSec: number;
   playheadSec: number;
-  activeRange: Range | null;
+  activeRange: TimeSpan | null;
   looping: boolean;
   loopStartSec: number;
   loopEndSec: number;
   maxSpanSec?: number;
   forwardBias?: boolean;
-}): Range {
+}): TimeSpan {
   const maxSpan = options.maxSpanSec ?? 60;
   const dur = Math.max(0.1, options.durationSec);
   if (dur <= maxSpan) {

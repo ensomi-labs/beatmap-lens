@@ -3,15 +3,16 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as ensomi from "ensomi";
 import {
-  computeGridFit,
-  createInitialState,
-  decomposeRangeToSpans,
-  projectRedLines,
-  rankInboxSpans,
-  ScriptedMockProvider,
-  SessionController,
-  SNAP_ROLES,
-  TRIGGER_LAYERS,
+  createKernelSession,
+  DagScheduler,
+  foldKernelJournal,
+  ReactiveKernelStore,
+  rangeUs,
+  resolveBarSnap,
+  sampleIndex,
+  secToUs,
+  us,
+  usToSec,
 } from "ensomi";
 import { describe, expect, it } from "vitest";
 
@@ -81,63 +82,51 @@ describe("stage-audio module boundary", () => {
     }
   });
 
-  it("resolves the hardened ensomi tempo contract cleanly in TypeScript and Vitest", () => {
-    expect(Object.keys(ensomi)).toHaveLength(65);
-    expect(SNAP_ROLES).toEqual(["transient_attack", "p_center", "harmonic_change", "release"]);
-    expect(TRIGGER_LAYERS).toEqual(["song_open", "micro_assist", "heavy_recompute"]);
+  it("resolves the hardened ensomi v2 kernel contract cleanly in TypeScript and Vitest", () => {
+    expect(Object.keys(ensomi)).toHaveLength(63);
+    expect(typeof DagScheduler).toBe("function");
+    expect(typeof ReactiveKernelStore).toBe("function");
+    expect(usToSec(secToUs(1.25))).toBeCloseTo(1.25, 6);
 
-    const controller = new SessionController({
-      provider: new ScriptedMockProvider(),
-      durationSec: 12,
+    const audio = {
+      audioHash: "sha256:test-audio-v2",
+      sampleRateHz: 48_000,
+      sampleCount: sampleIndex(576_000),
+      durationUs: us(12_000_000),
+    };
+    const session = createKernelSession({ audio });
+    session.applyDraft({
+      beats: [{ atUs: us(500_000) }, { atUs: us(1_000_000) }],
+      boundaries: [{ atUs: us(6_000_000) }],
     });
-    expect(controller.getState().durationSec).toBe(12);
-    controller.close();
+    expect(session.getState().segments).toHaveLength(2);
 
-    const scopes = decomposeRangeToSpans(
-      [
-        {
-          id: "seg-1",
-          t0: 0,
-          t1: 6,
-          regime: "auto",
-          kept: false,
-          source: "draft",
-          revision: 1,
-        },
-        {
-          id: "seg-2",
-          t0: 6,
-          t1: 12,
-          regime: "auto",
-          kept: false,
-          source: "draft",
-          revision: 1,
-        },
-      ],
-      { t0: 4, t1: 8 },
+    const placed = session.placeBeat({ atUs: us(1_500_000), intent: "clamp" });
+    expect(session.getState().beats.get(placed.id)?.intent).toBe("clamp");
+
+    const snap = resolveBarSnap(
+      session.getState(),
+      { kind: "beat", id: placed.id },
+      {
+        maxDistanceUs: us(120_000),
+        candidates: [
+          {
+            atUs: us(1_508_000),
+            role: "transient_attack",
+            confidence: 0.9,
+          },
+        ],
+      },
     );
-    expect(scopes).toEqual([
-      { segmentId: "seg-1", t0: 4, t1: 6 },
-      { segmentId: "seg-2", t0: 6, t1: 8 },
-    ]);
+    expect(snap?.atUs).toBe(us(1_508_000));
 
-    const fit = computeGridFit(
-      [{ id: "s1", timeSec: 0.5, source: "draft", revision: 1 }],
-      [
-        { id: "b1", timeSec: 0.5, source: "draft", revision: 1 },
-        { id: "b2", timeSec: 1.0, source: "draft", revision: 1 },
-      ],
-    );
-    expect(fit[0]?.status).toBe("on_grid");
+    const keptSeg = session.getState().segments[0];
+    if (!keptSeg) throw new Error("Expected initial segment");
+    session.keep({ kind: "segment", segmentId: keptSeg.id });
+    expect(session.getState().segments[0]?.approval).toBeDefined();
 
-    const projection = projectRedLines([
-      { id: "b1", timeSec: 0.5, source: "draft", revision: 1 },
-      { id: "b2", timeSec: 1.0, source: "draft", revision: 1 },
-    ]);
-    expect(projection.barPolicy).toBe("barlines_not_inferred");
-    expect(projection.redLines).toHaveLength(1);
-
-    const ranked = rankInboxSpans(createInitialState({ durationSec: 12 }));
-    expect(Array.isArray(ranked)).toBe(true);
+    const folded = foldKernelJournal(audio, session.getJournal());
+    expect(folded.nextTxId).toBe(session.getState().nextTxId);
+    expect(rangeUs(us(1_000_000), us(2_000_000)).endUs).toBe(us(2_000_000));
   });
 });
