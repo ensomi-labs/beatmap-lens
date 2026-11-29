@@ -1,8 +1,8 @@
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { SegmentRegime, SnapRole, SoundCharacteristics, SoundEndKind } from "ensomi";
@@ -22,13 +22,102 @@ export interface PythonCommand {
 }
 
 /**
+ * Resolves the main repository root when running inside a `git worktree` checkout
+ * (e.g. `/Users/l/.t3/worktrees/beatmap-lens/<id>` -> `/Users/l/ensomi/beatmap-lens`).
+ */
+export function resolveGitCommonRepoRoot(startDir: string = repoRoot): string | null {
+  let current = resolve(startDir);
+  for (let depth = 0; depth < 8; depth += 1) {
+    const dotGit = join(current, ".git");
+    if (existsSync(dotGit)) {
+      try {
+        const st = statSync(dotGit);
+        if (st.isFile()) {
+          const content = readFileSync(dotGit, "utf8").trim();
+          const match = /^gitdir:\s*(.+)$/m.exec(content);
+          if (match?.[1]) {
+            const gitDir = resolve(current, match[1].trim());
+            const commonDirFile = join(gitDir, "commondir");
+            if (existsSync(commonDirFile)) {
+              const relCommon = readFileSync(commonDirFile, "utf8").trim();
+              if (relCommon) {
+                const commonGitDir = resolve(gitDir, relCommon);
+                return dirname(commonGitDir);
+              }
+            }
+            return dirname(gitDir);
+          }
+        } else if (st.isDirectory()) {
+          const commonDirFile = join(dotGit, "commondir");
+          if (existsSync(commonDirFile)) {
+            const relCommon = readFileSync(commonDirFile, "utf8").trim();
+            if (relCommon) {
+              return dirname(resolve(dotGit, relCommon));
+            }
+          }
+          return current;
+        }
+      } catch {}
+      break;
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  try {
+    const out = execFileSync("git", ["-C", startDir, "rev-parse", "--git-common-dir"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (out) {
+      return dirname(resolve(startDir, out));
+    }
+  } catch {}
+
+  return null;
+}
+
+/**
+ * Fast filesystem check whether a virtualenv Python binary has `packageName` installed
+ * in its `site-packages`, avoiding subprocess overhead during daemon startup.
+ */
+export function hasPythonPackage(venvPythonPath: string, packageName: string): boolean {
+  try {
+    const venvDir = dirname(dirname(resolve(venvPythonPath)));
+    const libDir = join(venvDir, "lib");
+    if (existsSync(libDir)) {
+      for (const entry of readdirSync(libDir)) {
+        if (!entry.startsWith("python")) continue;
+        const sitePackages = join(libDir, entry, "site-packages");
+        if (
+          existsSync(join(sitePackages, packageName)) ||
+          existsSync(join(sitePackages, `${packageName}.py`))
+        ) {
+          return true;
+        }
+      }
+    }
+    const winSite = join(venvDir, "Lib", "site-packages");
+    if (existsSync(join(winSite, packageName)) || existsSync(join(winSite, `${packageName}.py`))) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+/**
  * Resolves the Python runtime for the warm Tempo daemon:
  *  1. `ENSOMI_PYTHON` when explicitly configured;
  *  2. `ensomi-model` `.venv/bin/python` (which provides BeatThis + PyTorch);
- *  3. repository `.venv/bin/python` if synced locally;
- *  4. `uv run --locked --project <repoRoot> python`.
+ *  3. main repository or worktree `.venv/bin/python` (discovering `<gitCommonDirParent>/.venv`
+ *     automatically across git worktrees and preferring `torch`-equipped environments);
+ *  4. `uv run --locked --project <commonRepoRoot ?? repoRoot> python`.
  */
-export function resolvePythonCommand(env: NodeJS.ProcessEnv = process.env): PythonCommand {
+export function resolvePythonCommand(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { repoRoot?: string },
+): PythonCommand {
   if (env.ENSOMI_PYTHON) {
     return {
       command: env.ENSOMI_PYTHON,
@@ -49,17 +138,40 @@ export function resolvePythonCommand(env: NodeJS.ProcessEnv = process.env): Pyth
       label: `ensomi-model (${modelVenv})`,
     };
   }
-  const localVenv = join(repoRoot, ".venv", "bin", "python");
-  if (existsSync(localVenv)) {
+
+  const targetRepoRoot = resolve(options?.repoRoot ?? repoRoot);
+  const commonRepoRoot = resolveGitCommonRepoRoot(targetRepoRoot);
+  const venvCandidates: Array<{ path: string; label: string }> = [];
+  if (commonRepoRoot && commonRepoRoot !== targetRepoRoot) {
+    const commonVenv = join(commonRepoRoot, ".venv", "bin", "python");
+    venvCandidates.push({
+      path: commonVenv,
+      label: `worktree common venv (${commonVenv})`,
+    });
+  }
+  const localVenv = join(targetRepoRoot, ".venv", "bin", "python");
+  venvCandidates.push({
+    path: localVenv,
+    label: `repo venv (${localVenv})`,
+  });
+
+  const existingVenvs = venvCandidates.filter((c) => existsSync(c.path));
+  if (existingVenvs.length > 0) {
+    const chosen =
+      existingVenvs.find((c) => hasPythonPackage(c.path, "torch")) ??
+      existingVenvs.find((c) => hasPythonPackage(c.path, "numpy")) ??
+      existingVenvs[0]!;
     return {
-      command: localVenv,
+      command: chosen.path,
       args: [],
-      label: `repo venv (${localVenv})`,
+      label: chosen.label,
     };
   }
+
+  const projectRoot = commonRepoRoot ?? targetRepoRoot;
   return {
     command: "uv",
-    args: ["run", "--locked", "--project", repoRoot, "python"],
+    args: ["run", "--locked", "--project", projectRoot, "python"],
     label: "uv run --locked python",
   };
 }
@@ -226,6 +338,26 @@ export interface DaemonRefitSoundSpanResponse {
         loudnessDb?: number | null;
       };
   canSplitSublayers?: boolean;
+  elapsedMs?: number;
+}
+
+export interface DaemonReconstructSoundPatternResponse {
+  soundId?: string | null;
+  candidateId: string;
+  auditionCandidateId?: string;
+  label?: string;
+  startUs: number;
+  endUs: number;
+  endKind: SoundEndKind;
+  anchors: Array<{ role: string; atUs: number; confidence: number }>;
+  characteristics?:
+    | SoundCharacteristics
+    | {
+        pitchHz?: number | null;
+        brightness?: number | null;
+        loudnessDb?: number | null;
+      };
+  hasSynthPattern?: boolean;
   elapsedMs?: number;
 }
 
@@ -584,6 +716,25 @@ export class TempoDaemonClient {
     signal?: AbortSignal,
   ): Promise<DaemonRefitSoundSpanResponse> {
     return this.request<DaemonRefitSoundSpanResponse>("refit_sound_span", { ...params }, signal);
+  }
+
+  reconstructSoundPattern(
+    params: {
+      audioPath: string;
+      candidateId?: string | undefined;
+      soundId?: string | undefined;
+      startUs?: number | undefined;
+      endUs?: number | undefined;
+      acceptedSounds?: ReadonlyArray<Record<string, unknown>> | undefined;
+      audioHash?: string | undefined;
+    },
+    signal?: AbortSignal,
+  ): Promise<DaemonReconstructSoundPatternResponse> {
+    return this.request<DaemonReconstructSoundPatternResponse>(
+      "reconstruct_sound_pattern",
+      { ...params },
+      signal,
+    );
   }
 
   renderSoundAudition(

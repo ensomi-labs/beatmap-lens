@@ -46,9 +46,11 @@ import {
   openSongSession,
   openWorkspaceFolder,
   recomputeSong,
+  reconstructSongSoundPattern,
   refitSongSoundSpan,
   rejectOffer,
   rejectOffersBatch,
+  type SnapTargetBarKind,
   type SoundAuditionMode,
   searchCorpusTracks,
   setClientWorkspaceDir,
@@ -79,11 +81,13 @@ import {
   computeAuditionWindow,
   computeOfferBeatPreview,
   computeUnbeatCaptureRadiusSec,
+  curateSemanticBarSnaps,
   type DecodedAuditionSlice,
   findSegmentAtTime,
   formatSecSpan,
   formatShortTimeSec,
   formatSignedMs,
+  formatStartedBeforeClick,
   isNativeActivationTarget,
   isTypingTarget,
   SEGMENT_REGIME_LABELS,
@@ -217,15 +221,33 @@ let corpusAbort: AbortController | null = null;
 const guessPointerMode = ref(false);
 const guessingSound = ref(false);
 const refittingSound = ref(false);
+const reconstructingPattern = ref(false);
 const snappingBar = ref(false);
 const activeSoundGroupId = ref<string | null>(null);
 const activeSoundVoiceOfferId = ref<string | null>(null);
 const checkedVoiceOfferIds = reactive(new Set<string>());
 const candidateBarFocus = ref<SoundBarFocus>("start");
-const soundAuditionMode = ref<SoundAuditionMode>("solo");
+const soundAuditionMode = ref<SoundAuditionMode>("span");
 const peeledCandidateIds = ref<string[]>([]);
 const soundGuessDismissedForProposalId = ref<string | null>(null);
 const soundAuditionPlayer = new SoundCandidateAuditionPlayer();
+
+let soundSpanEditSeq = 0;
+const optimisticSoundSpans = reactive(
+  new Map<
+    string,
+    { seq: number; epoch: number; songId: string; startUs: number; endUs: number }
+  >(),
+);
+const optimisticCandidateSpan = ref<{
+  seq: number;
+  epoch: number;
+  songId: string;
+  groupId: string;
+  offerId?: string;
+  startUs: number;
+  endUs: number;
+} | null>(null);
 
 // Async lifecycle flags & notices
 const loadingWorkspace = ref(false);
@@ -240,10 +262,17 @@ const notice = ref("");
 const silenceMs = ref<number | undefined>(undefined);
 const cuesDirty = ref(false);
 
-interface BoundSnapState {
+interface BoundSnapTargetDescriptor {
+  targetKind: SnapTargetBarKind;
+  targetKey: string;
+  originUs: number;
+  originSec: number;
+  startUs?: number;
+  endUs?: number;
+}
+
+interface BoundSnapState extends BoundSnapTargetDescriptor {
   songId: string;
-  beatId: string;
-  beatTimeSec: number;
   generation: number;
   candidates: LandmarkSnapOption[];
 }
@@ -296,10 +325,15 @@ const audioState = ref<"none" | "loading" | "ready">("none");
 const mixBuffer = shallowRef<AudioBuffer>();
 const playheadMs = ref(0);
 const motion = shallowRef<PlayheadMotion>();
+const auditionMotion = shallowRef<PlayheadMotion>();
+const activePlayheadMotion = computed<PlayheadMotion | undefined>(
+  () => motion.value ?? auditionMotion.value,
+);
 const playing = ref(false);
 const looping = ref(false);
 const loopRegion = ref<TimeRange>({ startMs: 0, endMs: 0 });
 const rate = ref<(typeof playbackRates)[number]>(1);
+let auditionReadoutTimer: ReturnType<typeof setTimeout> | undefined;
 
 let songEpoch = 0;
 let appliedLastSeq = -1;
@@ -442,8 +476,23 @@ const unbeats = computed<TempoUnbeatView[]>(() => {
 const sounds = computed<TempoSoundView[]>(() => {
   const raw = sessionPayload.value?.state.sounds ?? [];
   const curSong = loadedSongId.value;
-  if (!curSong || pendingEntityTimeSec.size === 0) return raw;
+  if (!curSong || (pendingEntityTimeSec.size === 0 && optimisticSoundSpans.size === 0)) {
+    return raw;
+  }
   return raw.map((s) => {
+    const optSpan = optimisticSoundSpans.get(s.id);
+    if (optSpan && optSpan.epoch === songEpoch && optSpan.songId === curSong) {
+      const startSec = optSpan.startUs / 1_000_000;
+      const endSec = optSpan.endUs / 1_000_000;
+      return {
+        ...s,
+        startUs: optSpan.startUs,
+        endUs: optSpan.endUs,
+        startSec,
+        endSec,
+        timeSec: startSec,
+      };
+    }
     const pending = pendingEntityTimeSec.get(entityNudgeKey(songEpoch, curSong, "sound", s.id));
     return pending !== undefined ? { ...s, timeSec: pending } : s;
   });
@@ -508,8 +557,19 @@ const stageSoundPreview = computed<StageSoundPreview | null>(() => {
     ver.items.length > 1 && activeSoundVoiceOfferId.value
       ? ver.items.find((it) => it.offerId === activeSoundVoiceOfferId.value)
       : ver.items[0];
-  const startUs = focusedVoice ? focusedVoice.startUs : ver.startUs;
-  const endUs = focusedVoice ? focusedVoice.endUs : ver.endUs;
+  let startUs = focusedVoice ? focusedVoice.startUs : ver.startUs;
+  let endUs = focusedVoice ? focusedVoice.endUs : ver.endUs;
+  const opt = optimisticCandidateSpan.value;
+  if (
+    opt &&
+    opt.epoch === songEpoch &&
+    opt.songId === loadedSongId.value &&
+    opt.groupId === ver.groupId &&
+    (ver.items.length <= 1 || !opt.offerId || opt.offerId === focusedVoice?.offerId)
+  ) {
+    startUs = opt.startUs;
+    endUs = opt.endUs;
+  }
   return {
     groupId: ver.groupId,
     ...(focusedVoice ? { offerId: focusedVoice.offerId } : {}),
@@ -582,23 +642,6 @@ const selectedBeat = computed(() => {
   return beats.value.find((b) => b.id === id);
 });
 
-const snapCandidates = computed<LandmarkSnapOption[]>(() => {
-  const current = snapState.value;
-  const beat = selectedBeat.value;
-  if (
-    !current ||
-    !beat ||
-    !isSongReadyForActions.value ||
-    current.songId !== loadedSongId.value ||
-    selection.value.kind !== "beat" ||
-    beat.id !== current.beatId ||
-    Math.abs(beat.timeSec - current.beatTimeSec) > 1e-6
-  ) {
-    return [];
-  }
-  return current.candidates;
-});
-
 const selectedUnbeat = computed(() => {
   if (selection.value.kind !== "unbeat") return undefined;
   const id = selection.value.id;
@@ -614,6 +657,81 @@ const selectedSound = computed(() => {
 const selectedSoundBarFocus = computed<SoundBarFocus>(() =>
   selection.value.kind === "sound" ? (selection.value.bar ?? "start") : "start",
 );
+
+function resolveCurrentSnapDescriptor(): BoundSnapTargetDescriptor | null {
+  if (selection.value.kind === "beat" && selectedBeat.value) {
+    const b = selectedBeat.value;
+    return {
+      targetKind: "beat",
+      targetKey: `beat:${b.id}`,
+      originUs: b.atUs,
+      originSec: b.timeSec,
+    };
+  }
+  if (selection.value.kind === "sound" && selectedSound.value) {
+    const s = selectedSound.value;
+    const bar = selectedSoundBarFocus.value;
+    const originUs = bar === "end" ? s.endUs : s.startUs;
+    return {
+      targetKind: bar === "end" ? "sound_end" : "sound_start",
+      targetKey: `sound:${s.id}:${bar}`,
+      originUs,
+      originSec: originUs / 1_000_000,
+      startUs: s.startUs,
+      endUs: s.endUs,
+    };
+  }
+  if (stageSoundPreview.value) {
+    const p = stageSoundPreview.value;
+    const bar = p.activeBar;
+    const originUs = bar === "end" ? p.endUs : p.startUs;
+    return {
+      targetKind: bar === "end" ? "candidate_end" : "candidate_start",
+      targetKey: `cand:${p.groupId}:${p.offerId ?? "_"}:${bar}`,
+      originUs,
+      originSec: originUs / 1_000_000,
+      startUs: p.startUs,
+      endUs: p.endUs,
+    };
+  }
+  return null;
+}
+
+const snapCandidates = computed<LandmarkSnapOption[]>(() => {
+  const current = snapState.value;
+  const desc = resolveCurrentSnapDescriptor();
+  if (
+    !current ||
+    !desc ||
+    !isSongReadyForActions.value ||
+    current.songId !== loadedSongId.value ||
+    current.targetKind !== desc.targetKind ||
+    current.targetKey !== desc.targetKey
+  ) {
+    return [];
+  }
+  if (desc.targetKind === "beat") {
+    if (Math.abs(current.originSec - desc.originSec) > 1e-6) return [];
+  } else if (Math.abs(current.originUs - desc.originUs) > 50) {
+    return [];
+  }
+  return current.candidates;
+});
+
+const activeCandidateOnsetLead = computed(() => {
+  const prop = activeSoundProposal.value;
+  const prev = stageSoundPreview.value;
+  if (!prop || !prev) return null;
+  return formatStartedBeforeClick(prev.startUs, prop.clickUs);
+});
+
+const activeTargetHasSynth = computed(() => {
+  if (selection.value.kind === "sound" && selectedSound.value) {
+    return Boolean(selectedSound.value.hasSynthPattern);
+  }
+  if (activeSoundVoiceItem.value?.hasSynthPattern) return true;
+  return Boolean(activeSoundVersion.value?.hasSynthPattern);
+});
 
 const selectedSoundGridFit = computed(() => {
   const s = selectedSound.value;
@@ -710,6 +828,9 @@ const toolbarStatus = computed(() => {
   }
   if (guessingSound.value) {
     return { tone: "warn", text: "Guessing…" };
+  }
+  if (reconstructingPattern.value) {
+    return { tone: "warn", text: "Synthesizing…" };
   }
   if (auditionRendering.value) {
     return { tone: "warn", text: "Rendering filter…" };
@@ -1162,6 +1283,7 @@ async function ensureEngine(preferredRate: number): Promise<StageAudioEngine> {
   created.setVolume(preferences.value.volume);
   created.setClickVolume(preferences.value.clickVolume);
   soundAuditionPlayer.setVolume(preferences.value.volume);
+  soundAuditionPlayer.setPlaybackRate(rate.value);
   engine = created;
   return created;
 }
@@ -1547,11 +1669,15 @@ function resetActiveSongContext() {
   recomputing.value = false;
   guessingSound.value = false;
   refittingSound.value = false;
+  reconstructingPattern.value = false;
   snappingBar.value = false;
   activeSoundGroupId.value = null;
   activeSoundVoiceOfferId.value = null;
   peeledCandidateIds.value = [];
   soundGuessDismissedForProposalId.value = null;
+  soundSpanEditSeq += 1;
+  optimisticSoundSpans.clear();
+  optimisticCandidateSpan.value = null;
   exportingFormat.value = null;
   inFlightEditCount.value = 0;
   queuedEntityNudges.clear();
@@ -1918,9 +2044,56 @@ function clampToBounds(timeMs: number): number {
   return Math.min(bounds.value.endMs, Math.max(bounds.value.startMs, timeMs));
 }
 
+function stepAuditionReadout() {
+  auditionReadoutTimer = undefined;
+  if (!soundAuditionPlayer.isPlaying) {
+    auditionMotion.value = undefined;
+    return;
+  }
+  const posMs = soundAuditionPlayer.currentSongPositionMs(performance.now());
+  if (posMs !== undefined) {
+    const clamped = clampToBounds(posMs);
+    playheadMs.value = clamped;
+    if (follow.value && stageWidth.value > 0) {
+      const jump = followView(view.value, clamped, stageWidth.value, minimumPrerollMs);
+      if (jump) setView(jump);
+    }
+  }
+  auditionReadoutTimer = setTimeout(stepAuditionReadout, 30);
+}
+
+soundAuditionPlayer.onPlaybackStart = (ev) => {
+  clearTimeout(auditionReadoutTimer);
+  const startMs = clampToBounds(ev.clipStartMs);
+  const endMs = Math.max(startMs, clampToBounds(ev.clipEndMs));
+  playheadMs.value = startMs;
+  auditionMotion.value = {
+    startPerfMs: ev.startPerfMs,
+    holdMs: startMs,
+    speed: ev.rate,
+    firstEndMs: endMs,
+    loop: null,
+  };
+  auditionReadoutTimer = setTimeout(stepAuditionReadout, 30);
+};
+
+soundAuditionPlayer.onPlaybackStop = (finalMs) => {
+  clearTimeout(auditionReadoutTimer);
+  auditionReadoutTimer = undefined;
+  auditionMotion.value = undefined;
+  if (finalMs !== undefined && !playing.value) {
+    playheadMs.value = clampToBounds(finalMs);
+  }
+};
+
 function shownPlayheadMs(): number {
-  if (!playing.value || !engine) return playheadMs.value;
-  return engine.shownAt(performance.now(), 0) ?? playheadMs.value;
+  if (playing.value && engine) {
+    return engine.shownAt(performance.now(), 0) ?? playheadMs.value;
+  }
+  if (soundAuditionPlayer.isPlaying) {
+    return soundAuditionPlayer.currentSongPositionMs(performance.now()) ?? playheadMs.value;
+  }
+  return playheadMs.value;
 }
 
 async function startPlayback(fromMs: number, endMs: number, loop: boolean) {
@@ -1980,7 +2153,10 @@ function transportStep() {
 
 function stop() {
   clearTimeout(transportTimer);
-  soundAuditionPlayer.stop();
+  clearTimeout(auditionReadoutTimer);
+  auditionReadoutTimer = undefined;
+  soundAuditionPlayer.stop(false);
+  auditionMotion.value = undefined;
   const shown = engine?.stop(0);
   if (playing.value && shown !== undefined) playheadMs.value = clampToBounds(shown);
   motion.value = undefined;
@@ -2051,9 +2227,15 @@ function toggleLoop() {
 }
 
 function setRate(nextRate: (typeof playbackRates)[number]) {
-  restartIfPlaying(() => {
-    rate.value = nextRate;
-  });
+  if (playing.value || engine?.starting) {
+    restartIfPlaying(() => {
+      rate.value = nextRate;
+      soundAuditionPlayer.setPlaybackRate(nextRate);
+    });
+    return;
+  }
+  rate.value = nextRate;
+  soundAuditionPlayer.setPlaybackRate(nextRate);
 }
 
 function toggleClicks() {
@@ -2119,58 +2301,141 @@ function toggleFlamCheck() {
 }
 
 // ============================================================================
-// Interactive Sound-Source Guessing, Layer Peeling, Split & Solo/Residual (#2)
+// Interactive Sound-Source Guessing, Two-Phase Synthesis & Audition (#2)
 // ============================================================================
 
-function playActiveSoundCandidate(overrideCandidateId?: string, overrideSoundId?: string) {
+function playSpanPreviewFromMix(
+  startUs: number,
+  endUs: number,
+  padBeforeUs = 0,
+  padAfterUs = 0,
+): boolean {
+  if (!engine || !mixChannels || mixChannels.length === 0 || !mixBuffer.value) {
+    return false;
+  }
+  if (playing.value || engine.starting) {
+    stop();
+  }
+  return soundAuditionPlayer.playSpanFromChannels(engine.context, {
+    channels: mixChannels,
+    sampleRate: mixBuffer.value.sampleRate,
+    startUs,
+    endUs,
+    padBeforeUs,
+    padAfterUs,
+    rate: rate.value,
+  });
+}
+
+function playActiveSoundCandidate(
+  overrideCandidateId?: string,
+  overrideSoundId?: string,
+  overrideBounds?: { startUs: number; endUs: number },
+) {
   const songId = loadedSongId.value;
   if (!songId || !engine) return;
   let candidateId = overrideCandidateId;
   let soundId = overrideSoundId;
+  let spanStartUs = overrideBounds?.startUs;
+  let spanEndUs = overrideBounds?.endUs;
+  let hasSynth = false;
+  let isImportSound = false;
 
-  if (!candidateId) {
-    if (selection.value.kind === "sound" && selectedSound.value) {
-      candidateId = selectedSound.value.auditionCandidateId ?? selectedSound.value.id;
-      soundId = selectedSound.value.id;
-    } else if (activeSoundVersion.value) {
-      const ver = activeSoundVersion.value;
-      const focusedVoice =
-        ver.items.length > 1 && activeSoundVoiceOfferId.value
-          ? ver.items.find((it) => it.offerId === activeSoundVoiceOfferId.value)
-          : undefined;
+  if (selection.value.kind === "sound" && selectedSound.value) {
+    const s = selectedSound.value;
+    if (!candidateId) candidateId = s.auditionCandidateId ?? s.id;
+    if (!soundId) soundId = s.id;
+    spanStartUs ??= s.startUs;
+    spanEndUs ??= s.endUs;
+    hasSynth = Boolean(s.hasSynthPattern);
+    isImportSound = s.source === "import";
+  } else if (activeSoundVersion.value) {
+    const ver = activeSoundVersion.value;
+    const focusedVoice =
+      ver.items.length > 1 && activeSoundVoiceOfferId.value
+        ? ver.items.find((it) => it.offerId === activeSoundVoiceOfferId.value)
+        : ver.items[0];
+    if (!candidateId) {
       candidateId = focusedVoice?.auditionCandidateId ?? ver.auditionCandidateId;
     }
+    const prev = stageSoundPreview.value;
+    spanStartUs ??= prev?.startUs ?? focusedVoice?.startUs ?? ver.startUs;
+    spanEndUs ??= prev?.endUs ?? focusedVoice?.endUs ?? ver.endUs;
+    hasSynth = Boolean(focusedVoice?.hasSynthPattern || ver.hasSynthPattern);
   }
+
+  if (playing.value || engine.starting) {
+    stop();
+  }
+
+  if (candidateId && !isImportSound) {
+    soundAuditionPlayer.prefetchAllModes(
+      engine.context,
+      songId,
+      candidateId,
+      soundAuditionMode.value,
+      soundId,
+    );
+  }
+
+  if (
+    (soundAuditionMode.value === "span" || isImportSound) &&
+    spanStartUs !== undefined &&
+    spanEndUs !== undefined &&
+    playSpanPreviewFromMix(spanStartUs, spanEndUs, 0, 0)
+  ) {
+    return;
+  }
+
+  if (soundAuditionMode.value === "synth" && !hasSynth && !reconstructingPattern.value) {
+    void handleReconstructSoundPattern(true);
+    return;
+  }
+
   if (!candidateId) return;
-  if (playing.value) stop();
   void soundAuditionPlayer.playCandidate(engine.context, {
     songId,
     candidateId,
     ...(soundId ? { soundId } : {}),
     mode: soundAuditionMode.value,
+    rate: rate.value,
+    ...(spanStartUs !== undefined ? { fallbackStartUs: spanStartUs } : {}),
+    ...(spanEndUs !== undefined ? { fallbackEndUs: spanEndUs } : {}),
   });
 }
 
 function setSoundAuditionModeAndPlay(mode: SoundAuditionMode) {
   soundAuditionMode.value = mode;
+  if (mode === "synth" && !activeTargetHasSynth.value) {
+    void handleReconstructSoundPattern(true);
+    return;
+  }
   playActiveSoundCandidate();
 }
 
 function selectSoundVersion(version: TempoSoundVersionView, autoPlay = true) {
+  optimisticCandidateSpan.value = null;
   activeSoundGroupId.value = version.groupId;
   activeSoundVoiceOfferId.value = version.items[0]?.offerId ?? null;
   candidateBarFocus.value = "start";
   bringIntoView(version.startSec * 1000);
   if (autoPlay) {
-    playActiveSoundCandidate(version.auditionCandidateId);
+    playActiveSoundCandidate(version.auditionCandidateId, undefined, {
+      startUs: version.startUs,
+      endUs: version.endUs,
+    });
   }
 }
 
 function selectSoundVoiceItem(item: TempoSoundVoiceItemView, autoPlay = true) {
+  optimisticCandidateSpan.value = null;
   activeSoundVoiceOfferId.value = item.offerId;
   candidateBarFocus.value = "start";
   if (autoPlay) {
-    playActiveSoundCandidate(item.auditionCandidateId);
+    playActiveSoundCandidate(item.auditionCandidateId, undefined, {
+      startUs: item.startUs,
+      endUs: item.endUs,
+    });
   }
 }
 
@@ -2236,6 +2501,7 @@ async function runGuessSoundsAt(
     }
 
     selection.value = { kind: "none" };
+    optimisticCandidateSpan.value = null;
     candidateBarFocus.value = "start";
     const firstVer = res.state.soundProposal?.versions[0];
     activeSoundGroupId.value = firstVer?.groupId ?? null;
@@ -2245,7 +2511,10 @@ async function runGuessSoundsAt(
     if (firstVer) {
       workspaceFrame.value?.showPane("right");
       bringIntoView(firstVer.startSec * 1000);
-      playActiveSoundCandidate(firstVer.auditionCandidateId);
+      playActiveSoundCandidate(firstVer.auditionCandidateId, undefined, {
+        startUs: firstVer.startUs,
+        endUs: firstVer.endUs,
+      });
     } else {
       notice.value = "No isolated sound layer found at that timestamp.";
     }
@@ -2277,9 +2546,77 @@ function handlePeelActiveVersion() {
     windowEndUs: prop.windowEndUs,
     rejectedCandidateIds: nextPeeled,
     rejectOfferIds: ver.includedOfferIds,
-    refineMode: "peel_residual",
+    refineMode: "other_source",
     preservePeeled: true,
   });
+}
+
+async function handleReconstructSoundPattern(autoPlay = true) {
+  if (!isSongReadyForActions.value || reconstructingPattern.value) return;
+  const capturedSongId = loadedSongId.value;
+  const capturedEpoch = songEpoch;
+  if (!capturedSongId) return;
+
+  const selSound = selection.value.kind === "sound" ? selectedSound.value : undefined;
+  const ver = !selSound ? activeSoundVersion.value : undefined;
+  if (!selSound && !ver) return;
+
+  reconstructingPattern.value = true;
+  error.value = "";
+  try {
+    const prev = stageSoundPreview.value;
+    const focusedOfferId =
+      ver && ver.items.length > 1 ? (activeSoundVoiceOfferId.value ?? undefined) : undefined;
+    const res = await reconstructSongSoundPattern(
+      capturedSongId,
+      selSound
+        ? {
+            soundId: selSound.id,
+            startUs: selSound.startUs,
+            endUs: selSound.endUs,
+          }
+        : {
+            groupId: ver!.groupId,
+            ...(focusedOfferId ? { offerId: focusedOfferId } : {}),
+            startUs: prev?.startUs ?? ver!.startUs,
+            endUs: prev?.endUs ?? ver!.endUs,
+          },
+    );
+    if (
+      disposed ||
+      capturedEpoch !== songEpoch ||
+      selectedSongId.value !== capturedSongId ||
+      loadedSongId.value !== capturedSongId
+    ) {
+      return;
+    }
+    applyPayload(res);
+    soundAuditionMode.value = "synth";
+    const candId = res.reconstruct?.auditionCandidateId;
+    if (candId) {
+      soundAuditionPlayer.invalidateCandidate(capturedSongId, candId);
+    }
+    if (autoPlay && engine && candId) {
+      if (playing.value || engine.starting) stop();
+      void soundAuditionPlayer.playCandidate(engine.context, {
+        songId: capturedSongId,
+        candidateId: candId,
+        ...(selSound ? { soundId: selSound.id } : {}),
+        mode: "synth",
+        rate: rate.value,
+        ...(res.reconstruct
+          ? {
+              fallbackStartUs: res.reconstruct.startUs,
+              fallbackEndUs: res.reconstruct.endUs,
+            }
+          : {}),
+      });
+    }
+  } catch (cause) {
+    if (!disposed && capturedEpoch === songEpoch) reportError(cause);
+  } finally {
+    if (capturedEpoch === songEpoch) reconstructingPattern.value = false;
+  }
 }
 
 function handleResetPeeled() {
@@ -2400,12 +2737,24 @@ async function handleRefitCandidateSpan(startUs: number, endUs: number, bar: Sou
   const ver = activeSoundVersion.value;
   if (!capturedSongId || !ver) return;
 
+  const focusedOfferId =
+    ver.items.length > 1 ? (activeSoundVoiceOfferId.value ?? undefined) : undefined;
+  const editSeq = ++soundSpanEditSeq;
   candidateBarFocus.value = bar;
+  optimisticCandidateSpan.value = {
+    seq: editSeq,
+    epoch: capturedEpoch,
+    songId: capturedSongId,
+    groupId: ver.groupId,
+    ...(focusedOfferId ? { offerId: focusedOfferId } : {}),
+    startUs,
+    endUs,
+  };
+
+  const ImmediateSpanPlayed = playSpanPreviewFromMix(startUs, endUs, 0, 0);
   refittingSound.value = true;
   error.value = "";
   try {
-    const focusedOfferId =
-      ver.items.length > 1 ? (activeSoundVoiceOfferId.value ?? undefined) : undefined;
     const res = await refitSongSoundSpan(capturedSongId, {
       groupId: ver.groupId,
       ...(focusedOfferId ? { offerId: focusedOfferId } : {}),
@@ -2414,6 +2763,7 @@ async function handleRefitCandidateSpan(startUs: number, endUs: number, bar: Sou
     });
     if (
       disposed ||
+      editSeq !== soundSpanEditSeq ||
       capturedEpoch !== songEpoch ||
       selectedSongId.value !== capturedSongId ||
       loadedSongId.value !== capturedSongId
@@ -2427,13 +2777,33 @@ async function handleRefitCandidateSpan(startUs: number, endUs: number, bar: Sou
       activeSoundVoiceOfferId.value = res.refit.offerId;
     }
     applyPayload(res);
-    if (res.refit?.auditionCandidateId) {
-      playActiveSoundCandidate(res.refit.auditionCandidateId);
+    if (optimisticCandidateSpan.value?.seq === editSeq) {
+      optimisticCandidateSpan.value = null;
+    }
+    if (res.refit?.auditionCandidateId && engine) {
+      soundAuditionPlayer.invalidateCandidate(capturedSongId, res.refit.auditionCandidateId);
+      soundAuditionPlayer.prefetchAllModes(
+        engine.context,
+        capturedSongId,
+        res.refit.auditionCandidateId,
+        soundAuditionMode.value,
+      );
+      if (!ImmediateSpanPlayed || soundAuditionMode.value !== "span") {
+        playActiveSoundCandidate(res.refit.auditionCandidateId, undefined, {
+          startUs: res.refit.startUs,
+          endUs: res.refit.endUs,
+        });
+      }
     }
   } catch (cause) {
+    if (optimisticCandidateSpan.value?.seq === editSeq) {
+      optimisticCandidateSpan.value = null;
+    }
     if (!disposed && capturedEpoch === songEpoch) reportError(cause);
   } finally {
-    if (capturedEpoch === songEpoch) refittingSound.value = false;
+    if (capturedEpoch === songEpoch && editSeq === soundSpanEditSeq) {
+      refittingSound.value = false;
+    }
   }
 }
 
@@ -2448,7 +2818,17 @@ async function handleRefitAcceptedSoundSpan(
   const capturedEpoch = songEpoch;
   if (!capturedSongId) return;
 
+  const editSeq = ++soundSpanEditSeq;
   selection.value = { kind: "sound", id: soundId, bar };
+  optimisticSoundSpans.set(soundId, {
+    seq: editSeq,
+    epoch: capturedEpoch,
+    songId: capturedSongId,
+    startUs,
+    endUs,
+  });
+
+  const ImmediateSpanPlayed = playSpanPreviewFromMix(startUs, endUs, 0, 0);
   refittingSound.value = true;
   error.value = "";
   try {
@@ -2459,6 +2839,7 @@ async function handleRefitAcceptedSoundSpan(
     });
     if (
       disposed ||
+      editSeq !== soundSpanEditSeq ||
       capturedEpoch !== songEpoch ||
       selectedSongId.value !== capturedSongId ||
       loadedSongId.value !== capturedSongId
@@ -2466,20 +2847,55 @@ async function handleRefitAcceptedSoundSpan(
       return;
     }
     applyPayload(res);
+    if (optimisticSoundSpans.get(soundId)?.seq === editSeq) {
+      optimisticSoundSpans.delete(soundId);
+    }
     cuesDirty.value = true;
-    if (res.refit?.auditionCandidateId) {
-      playActiveSoundCandidate(res.refit.auditionCandidateId, soundId);
+    if (res.refit?.auditionCandidateId && engine) {
+      soundAuditionPlayer.invalidateCandidate(capturedSongId, res.refit.auditionCandidateId);
+      soundAuditionPlayer.prefetchAllModes(
+        engine.context,
+        capturedSongId,
+        res.refit.auditionCandidateId,
+        soundAuditionMode.value,
+        soundId,
+      );
+      if (!ImmediateSpanPlayed || soundAuditionMode.value !== "span") {
+        playActiveSoundCandidate(res.refit.auditionCandidateId, soundId, {
+          startUs: res.refit.startUs,
+          endUs: res.refit.endUs,
+        });
+      }
     }
   } catch (cause) {
+    if (optimisticSoundSpans.get(soundId)?.seq === editSeq) {
+      optimisticSoundSpans.delete(soundId);
+    }
     if (!disposed && capturedEpoch === songEpoch) reportError(cause);
   } finally {
-    if (capturedEpoch === songEpoch) refittingSound.value = false;
+    if (capturedEpoch === songEpoch && editSeq === soundSpanEditSeq) {
+      refittingSound.value = false;
+    }
   }
 }
 
 // ============================================================================
-// Unified `Snap Key` (`S` key + `Snap` toolbar button)
+// Unified `Snap Key` (`S` key + `Snap` toolbar button + Inline Semantic Chips)
 // ============================================================================
+
+function pickTopSemanticSnap(candidates: readonly LandmarkSnapOption[]): LandmarkSnapOption | undefined {
+  if (candidates.length === 0) return undefined;
+  let best = candidates[0];
+  let bestScore = Number.NEGATIVE_INFINITY;
+  for (const cand of candidates) {
+    const score = cand.confidence - 0.35 * Math.min(1, Math.abs(cand.deltaMs) / 120);
+    if (score > bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+  return best;
+}
 
 async function triggerUnifiedSnap() {
   if (!isSongReadyForActions.value) return;
@@ -2487,6 +2903,13 @@ async function triggerUnifiedSnap() {
   const capturedSongId = loadedSongId.value;
   const capturedEpoch = songEpoch;
   if (!capturedSongId || !target) return;
+
+  const topCandidate =
+    target.kind !== "boundary" ? pickTopSemanticSnap(snapCandidates.value) : undefined;
+  if (topCandidate) {
+    await applySnapCandidate(topCandidate);
+    return;
+  }
 
   snappingBar.value = true;
   error.value = "";
@@ -2544,23 +2967,30 @@ async function triggerUnifiedSnap() {
   }
 }
 
-// Micro-assist snaps (`suggestSongSnaps` — selection-bound & zero `.jsonl` trace writes!)
-function requestSnapsForBeat(beatId: string, beatTimeSec: number, debounced = true) {
+// Micro-assist semantic snaps (`suggestSongSnaps` — selection-bound across Beat & Sound bars!)
+function requestSnapsForActiveBar(debounced = false) {
   clearSnapState();
   if (!isSongReadyForActions.value) return;
+  const desc = resolveCurrentSnapDescriptor();
   const capturedSongId = loadedSongId.value;
   const capturedEpoch = songEpoch;
+  if (!desc || !capturedSongId || capturedSongId !== selectedSongId.value) return;
   const reqSeq = ++localSnapSeq;
-  if (!capturedSongId || capturedSongId !== selectedSongId.value) return;
 
   const run = async () => {
     if (
       disposed ||
       reqSeq !== localSnapSeq ||
       capturedEpoch !== songEpoch ||
-      loadedSongId.value !== capturedSongId ||
-      selection.value.kind !== "beat" ||
-      selection.value.id !== beatId
+      loadedSongId.value !== capturedSongId
+    ) {
+      return;
+    }
+    const liveBefore = resolveCurrentSnapDescriptor();
+    if (
+      !liveBefore ||
+      liveBefore.targetKind !== desc.targetKind ||
+      liveBefore.targetKey !== desc.targetKey
     ) {
       return;
     }
@@ -2568,9 +2998,18 @@ function requestSnapsForBeat(beatId: string, beatTimeSec: number, debounced = tr
     snapsAbort = controller;
     snapsLoading.value = true;
     try {
+      const windowSec =
+        desc.targetKind === "sound_end" || desc.targetKind === "candidate_end" ? 0.16 : 0.12;
       const res = await suggestSongSnaps(
         capturedSongId,
-        { timeSec: beatTimeSec, windowSec: 0.12, immediate: true },
+        {
+          timeSec: desc.originSec,
+          windowSec,
+          immediate: true,
+          targetKind: desc.targetKind,
+          ...(desc.startUs !== undefined ? { startUs: desc.startUs } : {}),
+          ...(desc.endUs !== undefined ? { endUs: desc.endUs } : {}),
+        },
         controller.signal,
       );
       if (
@@ -2583,20 +3022,26 @@ function requestSnapsForBeat(beatId: string, beatTimeSec: number, debounced = tr
       ) {
         return;
       }
-      const liveBeat = selectedBeat.value;
+      const liveAfter = resolveCurrentSnapDescriptor();
       if (
         res.status === "ok" &&
-        selection.value.kind === "beat" &&
-        liveBeat &&
-        liveBeat.id === beatId &&
-        Math.abs(liveBeat.timeSec - beatTimeSec) <= 1e-6
+        liveAfter &&
+        liveAfter.targetKind === desc.targetKind &&
+        liveAfter.targetKey === desc.targetKey &&
+        (desc.targetKind === "beat"
+          ? Math.abs(liveAfter.originSec - desc.originSec) <= 1e-6
+          : Math.abs(liveAfter.originUs - desc.originUs) <= 50)
       ) {
+        const curated = curateSemanticBarSnaps(res.candidates, desc.originUs, {
+          targetKind: desc.targetKind,
+          ...(desc.startUs !== undefined ? { startUs: desc.startUs } : {}),
+          ...(desc.endUs !== undefined ? { endUs: desc.endUs } : {}),
+        });
         snapState.value = {
+          ...desc,
           songId: capturedSongId,
-          beatId,
-          beatTimeSec,
           generation: res.generation,
-          candidates: res.candidates,
+          candidates: curated,
         };
       }
     } catch (cause) {
@@ -2611,14 +3056,45 @@ function requestSnapsForBeat(beatId: string, beatTimeSec: number, debounced = tr
   };
 
   if (debounced) {
-    snapDebounceTimer = setTimeout(() => {
-      snapDebounceTimer = undefined;
+    queueMicrotask(() => {
       void run();
-    }, 35);
+    });
   } else {
     void run();
   }
 }
+
+function requestSnapsForBeat(_beatId: string, _beatTimeSec: number, debounced = true) {
+  requestSnapsForActiveBar(debounced);
+}
+
+watch(
+  () => {
+    if (!isSongReadyForActions.value || !loadedSongId.value) return "";
+    const d = resolveCurrentSnapDescriptor();
+    if (!d) return "";
+    return `${loadedSongId.value}::${d.targetKind}::${d.targetKey}::${d.originUs}`;
+  },
+  (key) => {
+    if (!key) {
+      clearSnapState();
+      return;
+    }
+    const cur = snapState.value;
+    const d = resolveCurrentSnapDescriptor();
+    if (
+      cur &&
+      d &&
+      cur.songId === loadedSongId.value &&
+      cur.targetKind === d.targetKind &&
+      cur.targetKey === d.targetKey &&
+      Math.abs(cur.originUs - d.originUs) <= 5
+    ) {
+      return;
+    }
+    requestSnapsForActiveBar(true);
+  },
+);
 
 function handleStageSelect(next: TempoSelection) {
   clearSnapState();
@@ -2627,19 +3103,16 @@ function handleStageSelect(next: TempoSelection) {
     activeRange.value = null;
   }
   if (next.kind === "beat" && isSongReadyForActions.value) {
-    const beat = beats.value.find((b) => b.id === next.id);
-    if (beat) requestSnapsForBeat(beat.id, beat.timeSec, true);
+    requestSnapsForActiveBar(true);
   } else if (next.kind === "sound" && isSongReadyForActions.value && engine && loadedSongId.value) {
     const snd = sounds.value.find((s) => s.id === next.id);
-    if (snd && snd.source !== "import") {
-      soundAuditionPlayer.prefetchAllModes(
-        engine.context,
-        loadedSongId.value,
-        snd.auditionCandidateId ?? snd.id,
-        soundAuditionMode.value,
-        snd.id,
-      );
+    if (snd) {
+      playActiveSoundCandidate(snd.auditionCandidateId ?? snd.id, snd.id, {
+        startUs: snd.startUs,
+        endUs: snd.endUs,
+      });
     }
+    requestSnapsForActiveBar(true);
   }
 }
 
@@ -3106,43 +3579,190 @@ function onToolbarCuePress(kind: "beat" | "unbeat" | "sound", event: MouseEvent)
 async function applySnapCandidate(candidate: LandmarkSnapOption) {
   if (!isSongReadyForActions.value) return;
   const bound = snapState.value;
-  const beat = selectedBeat.value;
+  const desc = resolveCurrentSnapDescriptor();
   const capturedSongId = loadedSongId.value;
   const capturedEpoch = songEpoch;
   if (
     !bound ||
-    !beat ||
+    !desc ||
     !capturedSongId ||
     bound.songId !== capturedSongId ||
-    bound.beatId !== beat.id ||
-    Math.abs(bound.beatTimeSec - beat.timeSec) > 1e-6
+    bound.targetKind !== desc.targetKind ||
+    bound.targetKey !== desc.targetKey
   ) {
     return;
   }
-  clearSnapState();
-  snappingBar.value = true;
-  error.value = "";
-  try {
-    const res = await snapSongBar(capturedSongId, {
-      kind: "beat",
-      id: beat.id,
-      candidate,
-    });
-    if (
-      disposed ||
-      capturedEpoch !== songEpoch ||
-      selectedSongId.value !== capturedSongId ||
-      loadedSongId.value !== capturedSongId
-    ) {
-      return;
+
+  if (desc.targetKind === "beat") {
+    const beat = selectedBeat.value;
+    if (!beat || Math.abs(bound.originSec - beat.timeSec) > 1e-6) return;
+    clearSnapState();
+    snappingBar.value = true;
+    error.value = "";
+    try {
+      const res = await snapSongBar(capturedSongId, {
+        kind: "beat",
+        id: beat.id,
+        candidate,
+      });
+      if (
+        disposed ||
+        capturedEpoch !== songEpoch ||
+        selectedSongId.value !== capturedSongId ||
+        loadedSongId.value !== capturedSongId
+      ) {
+        return;
+      }
+      applyPayload(res, { checkLocalInvalidation: true });
+      cuesDirty.value = true;
+      selection.value = { kind: "beat", id: beat.id };
+    } catch (cause) {
+      if (!disposed && capturedEpoch === songEpoch) reportError(cause);
+    } finally {
+      if (capturedEpoch === songEpoch) snappingBar.value = false;
     }
-    applyPayload(res, { checkLocalInvalidation: true });
-    cuesDirty.value = true;
-    selection.value = { kind: "beat", id: beat.id };
-  } catch (cause) {
-    if (!disposed && capturedEpoch === songEpoch) reportError(cause);
-  } finally {
-    if (capturedEpoch === songEpoch) snappingBar.value = false;
+    return;
+  }
+
+  if (desc.targetKind === "sound_start" || desc.targetKind === "sound_end") {
+    const snd = selectedSound.value;
+    if (!snd) return;
+    const maxDurUs = Math.round(durationSec.value * 1_000_000);
+    const nextStartUs =
+      desc.targetKind === "sound_start"
+        ? Math.min(snd.endUs - 5_000, Math.max(0, Math.round(candidate.atUs)))
+        : snd.startUs;
+    const nextEndUs =
+      desc.targetKind === "sound_end"
+        ? Math.min(maxDurUs, Math.max(snd.startUs + 5_000, Math.round(candidate.atUs)))
+        : snd.endUs;
+
+    const editSeq = ++soundSpanEditSeq;
+    clearSnapState();
+    optimisticSoundSpans.set(snd.id, {
+      seq: editSeq,
+      epoch: capturedEpoch,
+      songId: capturedSongId,
+      startUs: nextStartUs,
+      endUs: nextEndUs,
+    });
+    const ImmediateSpanPlayed = playSpanPreviewFromMix(nextStartUs, nextEndUs, 0, 0);
+    snappingBar.value = true;
+    error.value = "";
+    try {
+      const res = await snapSongBar(capturedSongId, {
+        kind: desc.targetKind,
+        id: snd.id,
+        candidate,
+      });
+      if (
+        disposed ||
+        editSeq !== soundSpanEditSeq ||
+        capturedEpoch !== songEpoch ||
+        selectedSongId.value !== capturedSongId ||
+        loadedSongId.value !== capturedSongId
+      ) {
+        return;
+      }
+      applyPayload(res, { checkLocalInvalidation: true });
+      if (optimisticSoundSpans.get(snd.id)?.seq === editSeq) {
+        optimisticSoundSpans.delete(snd.id);
+      }
+      cuesDirty.value = true;
+      selection.value = {
+        kind: "sound",
+        id: snd.id,
+        bar: desc.targetKind === "sound_end" ? "end" : "start",
+      };
+      if (!ImmediateSpanPlayed || soundAuditionMode.value !== "span") {
+        playActiveSoundCandidate(snd.auditionCandidateId ?? snd.id, snd.id, {
+          startUs: nextStartUs,
+          endUs: nextEndUs,
+        });
+      }
+    } catch (cause) {
+      if (optimisticSoundSpans.get(snd.id)?.seq === editSeq) {
+        optimisticSoundSpans.delete(snd.id);
+      }
+      if (!disposed && capturedEpoch === songEpoch) reportError(cause);
+    } finally {
+      if (capturedEpoch === songEpoch) snappingBar.value = false;
+    }
+    return;
+  }
+
+  if (desc.targetKind === "candidate_start" || desc.targetKind === "candidate_end") {
+    const prev = stageSoundPreview.value;
+    if (!prev) return;
+    const maxDurUs = Math.round(durationSec.value * 1_000_000);
+    const nextStartUs =
+      desc.targetKind === "candidate_start"
+        ? Math.min(prev.endUs - 5_000, Math.max(0, Math.round(candidate.atUs)))
+        : prev.startUs;
+    const nextEndUs =
+      desc.targetKind === "candidate_end"
+        ? Math.min(maxDurUs, Math.max(prev.startUs + 5_000, Math.round(candidate.atUs)))
+        : prev.endUs;
+
+    const editSeq = ++soundSpanEditSeq;
+    clearSnapState();
+    optimisticCandidateSpan.value = {
+      seq: editSeq,
+      epoch: capturedEpoch,
+      songId: capturedSongId,
+      groupId: prev.groupId,
+      ...(prev.offerId ? { offerId: prev.offerId } : {}),
+      startUs: nextStartUs,
+      endUs: nextEndUs,
+    };
+    const ImmediateSpanPlayed = playSpanPreviewFromMix(nextStartUs, nextEndUs, 0, 0);
+    snappingBar.value = true;
+    error.value = "";
+    try {
+      const res = await snapSongBar(capturedSongId, {
+        kind: desc.targetKind,
+        groupId: prev.groupId,
+        ...(prev.offerId ? { offerId: prev.offerId } : {}),
+        startUs: prev.startUs,
+        endUs: prev.endUs,
+        candidate,
+      });
+      if (
+        disposed ||
+        editSeq !== soundSpanEditSeq ||
+        capturedEpoch !== songEpoch ||
+        selectedSongId.value !== capturedSongId ||
+        loadedSongId.value !== capturedSongId
+      ) {
+        return;
+      }
+      const maybeRefit = (
+        res as { refit?: { groupId?: string; offerId?: string; auditionCandidateId?: string } }
+      ).refit;
+      if (maybeRefit?.groupId) {
+        activeSoundGroupId.value = maybeRefit.groupId;
+      }
+      if (maybeRefit?.offerId) {
+        activeSoundVoiceOfferId.value = maybeRefit.offerId;
+      }
+      applyPayload(res);
+      if (optimisticCandidateSpan.value?.seq === editSeq) {
+        optimisticCandidateSpan.value = null;
+      }
+      if (!ImmediateSpanPlayed || soundAuditionMode.value !== "span") {
+        playActiveSoundCandidate(maybeRefit?.auditionCandidateId, undefined, {
+          startUs: nextStartUs,
+          endUs: nextEndUs,
+        });
+      }
+    } catch (cause) {
+      if (optimisticCandidateSpan.value?.seq === editSeq) {
+        optimisticCandidateSpan.value = null;
+      }
+      if (!disposed && capturedEpoch === songEpoch) reportError(cause);
+    } finally {
+      if (capturedEpoch === songEpoch) snappingBar.value = false;
+    }
   }
 }
 
@@ -3969,10 +4589,15 @@ function handleKeydown(event: KeyboardEvent) {
     return;
   }
 
-  // Number keys 1..9: Snap beat when beat selected, else switch Sound Guess candidate Version 1..K!
+  // Number keys 1..9: Snap beat (or selected sound when no guess bar is open), else switch Sound Guess candidate Version 1..K!
   if (/^[1-9]$/.test(key) && isSongReadyForActions.value) {
     const numIdx = Number(key) - 1;
-    if (selection.value.kind === "beat" && snapCandidates.value.length > 0 && numIdx < 4) {
+    if (
+      (selection.value.kind === "beat" ||
+        (selection.value.kind === "sound" && !activeSoundProposal.value)) &&
+      snapCandidates.value.length > 0 &&
+      numIdx < 4
+    ) {
       const candidate = snapCandidates.value[numIdx];
       if (candidate) {
         event.preventDefault();
@@ -4125,6 +4750,7 @@ onBeforeUnmount(() => {
   clearTimeout(snapDebounceTimer);
   clearTimeout(corpusSearchTimer);
   clearTimeout(transportTimer);
+  clearTimeout(auditionReadoutTimer);
   window.removeEventListener("keydown", handleKeydown);
   window.removeEventListener("keyup", handleKeyup);
   window.removeEventListener("blur", handleWindowBlur);
@@ -4839,6 +5465,12 @@ onBeforeUnmount(() => {
                 >
                   <kbd>{{ idx + 1 }}</kbd>
                   <span class="tempo-version-pill-text">{{ ver.label }}</span>
+                  <span
+                    v-if="formatStartedBeforeClick(ver.startUs, activeSoundProposal.clickUs)"
+                    class="tempo-version-pill-onset"
+                  >
+                    {{ formatStartedBeforeClick(ver.startUs, activeSoundProposal.clickUs) }}
+                  </span>
                 </button>
               </div>
 
@@ -4859,7 +5491,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="tool-button"
-                  title="Replay active candidate layer"
+                  title="Replay active candidate layer at current rate"
                   @click="playActiveSoundCandidate()"
                 >
                   Replay
@@ -4869,10 +5501,10 @@ onBeforeUnmount(() => {
                   type="button"
                   class="tool-button"
                   :disabled="guessingSound"
-                  title="Peel away this layer and re-guess quieter underlying layers (⇧Tab)"
+                  title="Re-rank other distinct sound sources active across this moment (⇧Tab)"
                   @click="handlePeelActiveVersion"
                 >
-                  Peel / Not This
+                  Other Source / Not This
                 </button>
 
                 <button
@@ -4880,10 +5512,21 @@ onBeforeUnmount(() => {
                   type="button"
                   class="tool-button"
                   :disabled="guessingSound"
-                  title="Reset peeled layer exclusions"
+                  title="Reset excluded source hypotheses"
                   @click="handleResetPeeled"
                 >
-                  Reset Peel ({{ peeledCandidateIds.length }})
+                  Reset Excluded ({{ peeledCandidateIds.length }})
+                </button>
+
+                <button
+                  type="button"
+                  class="tool-button"
+                  :disabled="reconstructingPattern || guessingSound"
+                  :aria-pressed="Boolean(activeTargetHasSynth && soundAuditionMode === 'synth')"
+                  title="Phase 2 (optional): Synthesize an unoccluded constructive pattern for this source"
+                  @click="handleReconstructSoundPattern(true)"
+                >
+                  Reconstruct Pattern (Synth)
                 </button>
 
                 <button
@@ -4901,10 +5544,10 @@ onBeforeUnmount(() => {
                   type="button"
                   class="tool-button tool-button--primary"
                   :disabled="!activeSoundVersion.actionable || updatingEdit"
-                  title="Accept sound layer (Enter / Tab)"
+                  title="Accept sound span (Enter / Tab)"
                   @click="handleAcceptActiveSoundVersion"
                 >
-                  Accept <kbd>↵</kbd>
+                  Accept Sound <kbd>↵</kbd>
                 </button>
 
                 <button
@@ -4980,7 +5623,7 @@ onBeforeUnmount(() => {
             :offer-preview="offerPreview"
             :ab-comparing="abComparing"
             :playhead-ms="playheadMs"
-            :playhead-motion="motion"
+            :playhead-motion="activePlayheadMotion"
             :loop-region="loopRegion"
             :looping="looping"
             @resize="onStageResize"
@@ -5021,6 +5664,16 @@ onBeforeUnmount(() => {
                 <span>{{ activeSoundVersion.label }}</span>
               </div>
               <div class="prop-row">
+                <span>Span</span>
+                <span class="data">
+                  {{ formatSourceTime((stageSoundPreview?.startUs ?? activeSoundVersion.startUs) / 1000, 3) }} –
+                  {{ formatSourceTime((stageSoundPreview?.endUs ?? activeSoundVersion.endUs) / 1000, 3) }}
+                  <span v-if="activeCandidateOnsetLead" class="tempo-onset-lead">
+                    ({{ activeCandidateOnsetLead }})
+                  </span>
+                </span>
+              </div>
+              <div class="prop-row">
                 <span>Type</span>
                 <span>
                   {{ SOUND_VERSION_KIND_LABELS[activeSoundVersion.kind] }} ·
@@ -5029,27 +5682,48 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="tempo-inspector-group">
-                <span class="toolbar-label">Active bar handle (drag on stage or press S to Snap)</span>
+                <span class="toolbar-label">Phase 1 · Lock [start, end] handles (drag or S)</span>
                 <fieldset class="segmented tempo-full-segmented" aria-label="Candidate bar focus">
                   <button
                     type="button"
                     :aria-pressed="candidateBarFocus === 'start'"
                     @click="candidateBarFocus = 'start'"
                   >
-                    Start · {{ formatSourceTime((stageSoundPreview?.startUs ?? activeSoundVersion.startUs) / 1000, 3) }}
+                    [ Start · {{ formatSourceTime((stageSoundPreview?.startUs ?? activeSoundVersion.startUs) / 1000, 3) }}
                   </button>
                   <button
                     type="button"
                     :aria-pressed="candidateBarFocus === 'end'"
                     @click="candidateBarFocus = 'end'"
                   >
-                    End · {{ formatSourceTime((stageSoundPreview?.endUs ?? activeSoundVersion.endUs) / 1000, 3) }}
+                    End · {{ formatSourceTime((stageSoundPreview?.endUs ?? activeSoundVersion.endUs) / 1000, 3) }} ]
                   </button>
                 </fieldset>
               </div>
 
+              <div v-if="snapCandidates.length > 0" class="tempo-inspector-group">
+                <span class="toolbar-label">
+                  Snap {{ candidateBarFocus }} bar
+                  <template v-if="snapsLoading"> · scanning</template>
+                </span>
+                <div class="tempo-snap-list">
+                  <button
+                    v-for="(cand, idx) in snapCandidates"
+                    :key="`${cand.role}-${cand.atUs}-${idx}`"
+                    type="button"
+                    class="tempo-snap-row"
+                    @click="applySnapCandidate(cand)"
+                  >
+                    <kbd>{{ cand.deltaMs < 0 ? "←" : "→" }}</kbd>
+                    <span class="tempo-snap-row-label">{{ cand.label }}</span>
+                    <span class="tempo-snap-row-role">{{ SNAP_ROLE_LABELS[cand.role] }}</span>
+                    <span class="tempo-snap-row-delta">{{ formatSignedMs(cand.deltaMs, 1) }}</span>
+                  </button>
+                </div>
+              </div>
+
               <div class="tempo-inspector-group">
-                <span class="toolbar-label">Audition isolated layer</span>
+                <span class="toolbar-label">Ear-check audition (honors {{ rate }}× rate)</span>
                 <div class="tempo-action-grid">
                   <fieldset class="segmented" aria-label="Inspector sound audition mode">
                     <button
@@ -5070,6 +5744,21 @@ onBeforeUnmount(() => {
                     @click="triggerUnifiedSnap"
                   >
                     Snap {{ candidateBarFocus }} <kbd>S</kbd>
+                  </button>
+                </div>
+              </div>
+
+              <div class="tempo-inspector-group">
+                <span class="toolbar-label">Phase 2 · Unoccluded pattern (optional)</span>
+                <div class="tempo-action-grid">
+                  <button
+                    type="button"
+                    class="tool-button"
+                    :disabled="reconstructingPattern || guessingSound"
+                    :aria-pressed="Boolean(activeTargetHasSynth && soundAuditionMode === 'synth')"
+                    @click="handleReconstructSoundPattern(true)"
+                  >
+                    {{ activeTargetHasSynth ? "Refresh Synth Pattern" : "Reconstruct Pattern (Synth)" }}
                   </button>
                 </div>
               </div>
@@ -5139,7 +5828,7 @@ onBeforeUnmount(() => {
                   :disabled="guessingSound"
                   @click="handlePeelActiveVersion"
                 >
-                  Peel / Not This
+                  Other Source / Not This
                 </button>
                 <button
                   v-if="activeSoundVersion.canSplitSublayers"
@@ -5157,7 +5846,7 @@ onBeforeUnmount(() => {
                   :disabled="!activeSoundVersion.actionable || updatingEdit"
                   @click="handleAcceptActiveSoundVersion"
                 >
-                  Accept <kbd>↵</kbd>
+                  Accept Sound <kbd>↵</kbd>
                 </button>
               </div>
             </div>
@@ -5512,16 +6201,37 @@ onBeforeUnmount(() => {
                     :aria-pressed="selectedSoundBarFocus === 'start'"
                     @click="selection = { kind: 'sound', id: selectedSound.id, bar: 'start' }"
                   >
-                    Start bar
+                    [ Start bar
                   </button>
                   <button
                     type="button"
                     :aria-pressed="selectedSoundBarFocus === 'end'"
                     @click="selection = { kind: 'sound', id: selectedSound.id, bar: 'end' }"
                   >
-                    End bar
+                    End bar ]
                   </button>
                 </fieldset>
+              </div>
+
+              <div v-if="snapCandidates.length > 0" class="tempo-inspector-group">
+                <span class="toolbar-label">
+                  Snap {{ selectedSoundBarFocus }} bar
+                  <template v-if="snapsLoading"> · scanning</template>
+                </span>
+                <div class="tempo-snap-list">
+                  <button
+                    v-for="(cand, idx) in snapCandidates"
+                    :key="`${cand.role}-${cand.atUs}-${idx}`"
+                    type="button"
+                    class="tempo-snap-row"
+                    @click="applySnapCandidate(cand)"
+                  >
+                    <kbd>{{ cand.deltaMs < 0 ? "←" : "→" }}</kbd>
+                    <span class="tempo-snap-row-label">{{ cand.label }}</span>
+                    <span class="tempo-snap-row-role">{{ SNAP_ROLE_LABELS[cand.role] }}</span>
+                    <span class="tempo-snap-row-delta">{{ formatSignedMs(cand.deltaMs, 1) }}</span>
+                  </button>
+                </div>
               </div>
 
               <div class="tempo-inspector-group">
@@ -5539,7 +6249,7 @@ onBeforeUnmount(() => {
               </div>
 
               <div v-if="selectedSound.source !== 'import'" class="tempo-inspector-group">
-                <span class="toolbar-label">Audition sound layer</span>
+                <span class="toolbar-label">Audition sound layer (honors {{ rate }}× rate)</span>
                 <div class="tempo-action-grid">
                   <fieldset class="segmented" aria-label="Accepted sound audition">
                     <button
@@ -5558,6 +6268,27 @@ onBeforeUnmount(() => {
                     @click="playActiveSoundCandidate()"
                   >
                     Replay
+                  </button>
+                  <button
+                    type="button"
+                    class="tool-button"
+                    :disabled="reconstructingPattern"
+                    :aria-pressed="Boolean(selectedSound.hasSynthPattern && soundAuditionMode === 'synth')"
+                    @click="handleReconstructSoundPattern(true)"
+                  >
+                    {{ selectedSound.hasSynthPattern ? "Refresh Synth Pattern" : "Reconstruct Pattern (Synth)" }}
+                  </button>
+                </div>
+              </div>
+              <div v-else class="tempo-inspector-group">
+                <span class="toolbar-label">Audition span ({{ rate }}× rate)</span>
+                <div class="tempo-action-grid">
+                  <button
+                    type="button"
+                    class="tool-button"
+                    @click="playSpanPreviewFromMix(selectedSound.startUs, selectedSound.endUs, 0, 0)"
+                  >
+                    Play Span
                   </button>
                 </div>
               </div>
@@ -6008,7 +6739,7 @@ onBeforeUnmount(() => {
 .tempo-version-pill {
   display: inline-flex;
   min-height: var(--control-h-sm);
-  max-width: 180px;
+  max-width: 260px;
   align-items: center;
   gap: 4px;
   padding: 0 6px;
@@ -6040,6 +6771,23 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.tempo-version-pill-onset {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border-radius: 2px;
+  color: var(--signal);
+  background: var(--field);
+  font-family: var(--font-data);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tempo-onset-lead {
+  color: var(--signal);
+  font-size: var(--text-2xs);
 }
 
 .tempo-sound-bar-controls {

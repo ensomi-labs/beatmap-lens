@@ -49,6 +49,7 @@ class CandidateRecord:
     mask_ms: np.ndarray      # float32 [2, F_long, T_mask] in [0, 1] unitary Mid/Side space
     pitch_hz: float | None = None
     sub_candidate_ids: list[str] = field(default_factory=list)
+    synth_pcm: np.ndarray | None = None
 
 
 def _compute_file_sha256(audio_path: str) -> str:

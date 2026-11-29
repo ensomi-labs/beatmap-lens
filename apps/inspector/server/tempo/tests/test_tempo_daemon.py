@@ -1000,6 +1000,143 @@ class SoundPrototypeFallbackAndSeamTest(unittest.TestCase):
             finally:
                 server.close()
 
+    def test_sustained_chord_before_click_defeasible_other_source_and_phase2_synth(self):
+        import base64
+        import struct
+
+        with tempfile.TemporaryDirectory() as folder:
+            wav_path = Path(folder) / "sustained_chord_and_drum.wav"
+            dur_s = 3.0
+            t = np.arange(int(RATE * dur_s)) / RATE
+            # Sustained triad (A3 + C#4 + E4) starting at 0.38s and holding across click t=1.00s until 2.05s
+            chord_env = np.zeros_like(t)
+            c0, c1 = int(0.38 * RATE), int(2.05 * RATE)
+            ramp = int(0.02 * RATE)
+            chord_env[c0:c1] = 1.0
+            chord_env[c0 : c0 + ramp] = np.linspace(0.0, 1.0, ramp)
+            chord_env[c1 - ramp : c1] = np.linspace(1.0, 0.0, ramp)
+            chord = chord_env * (
+                0.22 * np.sin(2.0 * np.pi * 220.0 * t)
+                + 0.18 * np.sin(2.0 * np.pi * 277.18 * t)
+                + 0.16 * np.sin(2.0 * np.pi * 329.63 * t)
+            )
+            # Concurrent kick + hi-hat transient at 1.000s
+            kick_env = np.zeros_like(t)
+            k0, k1 = int(1.000 * RATE), int(1.110 * RATE)
+            kt = np.arange(k1 - k0) / RATE
+            kick_env[k0:k1] = 0.55 * np.exp(-kt / 0.022) * np.sin(
+                2.0 * np.pi * np.cumsum(55.0 + 130.0 * np.exp(-kt / 0.008)) / RATE
+            )
+            sig = chord + kick_env + 0.35 * click_train([1.000], dur_s, rate=RATE)
+            stereo = np.column_stack([sig, 0.94 * sig])
+            write_wav(wav_path, stereo, rate=RATE)
+
+            def _decode_float32_wav(b64_str: str) -> tuple[int, int, np.ndarray]:
+                raw = base64.b64decode(b64_str)
+                self.assertEqual(raw[:4], b"RIFF")
+                fmt_tag = struct.unpack_from("<H", raw, 20)[0]
+                sr_out = struct.unpack_from("<I", raw, 24)[0]
+                pos = 12
+                while pos + 8 <= len(raw):
+                    cid_tag = raw[pos : pos + 4]
+                    csz = struct.unpack_from("<I", raw, pos + 4)[0]
+                    if cid_tag == b"data":
+                        data = np.frombuffer(raw[pos + 8 : pos + 8 + csz], dtype="<f4")
+                        return fmt_tag, sr_out, data
+                    pos += 8 + csz + (csz & 1)
+                raise AssertionError("Missing RIFF data chunk")
+
+            server = daemon.DaemonServer(engine=daemon.TempoEngine(backend="dsp"))
+            try:
+                click_us = 1_000_000
+                g0 = server.dispatch_sync(
+                    "guess_sounds",
+                    {"audioPath": str(wav_path), "clickUs": click_us},
+                )
+                v0 = g0["versions"]
+                self.assertGreaterEqual(len(v0), 3)
+                # Zero residual clutter
+                for ver in v0:
+                    self.assertNotEqual(ver["kind"], "residual_complement")
+                    self.assertNotIn("residual", ver["label"].lower())
+                # At least one sustained chord/harmony candidate must trace back well before clickUs (started ~ -0.62s)
+                earliest_start_us = min(ver["startUs"] for ver in v0)
+                self.assertLessEqual(earliest_start_us, 550_000)
+
+                # Defeasible `other_source` across 6 rounds: loudness NEVER collapses into silence!
+                rejected: list[str] = []
+                cur_versions = v0
+                for _round in range(6):
+                    top_cid = cur_versions[0]["auditionCandidateId"]
+                    solo_wav = server.dispatch_sync(
+                        "render_sound_audition",
+                        {"audioPath": str(wav_path), "candidateId": top_cid, "mode": "solo"},
+                    )
+                    fmt_tag, sr_out, samples = _decode_float32_wav(solo_wav["wavBase64"])
+                    self.assertEqual(fmt_tag, 3)
+                    self.assertEqual(sr_out, RATE)
+                    rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
+                    self.assertGreaterEqual(rms, 0.025)
+
+                    rejected.append(top_cid)
+                    nxt = server.dispatch_sync(
+                        "guess_sounds",
+                        {
+                            "audioPath": str(wav_path),
+                            "clickUs": click_us,
+                            "rejectedCandidateIds": rejected,
+                            "refineMode": "other_source",
+                        },
+                    )
+                    cur_versions = nxt["versions"]
+                    self.assertGreaterEqual(len(cur_versions), 2)
+                    for ver in cur_versions:
+                        self.assertNotEqual(ver["kind"], "residual_complement")
+
+                # Phase 2 constructive synthesis (`reconstruct_sound_pattern` + `mode="synth"` and `mode="span"`)
+                target_ver = next(
+                    (ver for ver in v0 if ver["startUs"] <= 550_000),
+                    v0[0],
+                )
+                recon = server.dispatch_sync(
+                    "reconstruct_sound_pattern",
+                    {
+                        "audioPath": str(wav_path),
+                        "candidateId": target_ver["auditionCandidateId"],
+                        "startUs": target_ver["startUs"],
+                        "endUs": target_ver["endUs"],
+                    },
+                )
+                self.assertTrue(recon["hasSynthPattern"])
+
+                synth_wav = server.dispatch_sync(
+                    "render_sound_audition",
+                    {
+                        "audioPath": str(wav_path),
+                        "candidateId": recon["auditionCandidateId"],
+                        "mode": "synth",
+                    },
+                )
+                s_fmt, s_sr, s_pcm = _decode_float32_wav(synth_wav["wavBase64"])
+                self.assertEqual(s_fmt, 3)
+                self.assertEqual(s_sr, RATE)
+                self.assertGreater(float(np.sqrt(np.mean(s_pcm.astype(np.float64) ** 2))), 0.03)
+
+                span_wav = server.dispatch_sync(
+                    "render_sound_audition",
+                    {
+                        "audioPath": str(wav_path),
+                        "candidateId": recon["auditionCandidateId"],
+                        "mode": "span",
+                    },
+                )
+                sp_fmt, sp_sr, sp_pcm = _decode_float32_wav(span_wav["wavBase64"])
+                self.assertEqual(sp_fmt, 3)
+                self.assertEqual(sp_sr, RATE)
+                self.assertGreater(sp_pcm.size, 100)
+            finally:
+                server.close()
+
     def test_dynamic_sound_prototype_loader_honors_ensomi_sound_prototype_dir(self):
         with tempfile.TemporaryDirectory() as proto_root:
             pkg_dir = Path(proto_root) / "sound_prototype"

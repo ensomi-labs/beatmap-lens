@@ -70,6 +70,8 @@ const engineSpy = vi.hoisted(() => ({
   overrideHeardAt: undefined as (() => number | undefined) | undefined,
   overrideAudioFrames: null as number | null,
   soundAuditionPlays: 0,
+  sourcePlaybackRates: [] as number[],
+  lastActiveSource: null as { playbackRate: { value: number } } | null,
 }));
 
 vi.mock("../stage-audio", async () => {
@@ -88,6 +90,7 @@ vi.mock("../stage-audio", async () => {
         };
         createBufferSource: () => {
           buffer: AudioBuffer | null;
+          playbackRate: { value: number };
           onended: (() => void) | null;
           connect: () => void;
           disconnect: () => void;
@@ -111,16 +114,22 @@ vi.mock("../stage-audio", async () => {
             connect() {},
             disconnect() {},
           }),
-          createBufferSource: () => ({
-            buffer: null,
-            onended: null,
-            connect() {},
-            disconnect() {},
-            start() {
-              engineSpy.soundAuditionPlays += 1;
-            },
-            stop() {},
-          }),
+          createBufferSource: () => {
+            const node = {
+              buffer: null as AudioBuffer | null,
+              playbackRate: { value: 1 },
+              onended: null as (() => void) | null,
+              connect() {},
+              disconnect() {},
+              start() {
+                engineSpy.soundAuditionPlays += 1;
+                engineSpy.sourcePlaybackRates.push(node.playbackRate.value);
+                engineSpy.lastActiveSource = node;
+              },
+              stop() {},
+            };
+            return node;
+          },
           decodeAudioData: async (buf: ArrayBuffer) => {
             if (buf.byteLength >= 12) {
               const dv = new DataView(buf);
@@ -265,10 +274,14 @@ vi.mock("./TempoStage.vue", () => ({
           (attrs.snapCandidates ?? attrs["snap-candidates"]) as LandmarkSnapOption[] | undefined
         )?.slice(0, 4);
         const sel = attrs.selection as { kind?: string } | undefined;
+        const preview = (attrs.activeSoundPreview ?? attrs["active-sound-preview"]) as unknown;
+        const showSnaps =
+          Boolean(inlineSnaps && inlineSnaps.length > 0) &&
+          (sel?.kind === "beat" || sel?.kind === "sound" || Boolean(preview));
         return h(
           "div",
           { class: "tempo-stage-stub" },
-          sel?.kind === "beat" && inlineSnaps && inlineSnaps.length > 0
+          showSnaps && inlineSnaps
             ? inlineSnaps.map((cand, i) =>
                 h(
                   "button",
@@ -716,6 +729,9 @@ function publishMockSoundGuess(rec: MockSongRecord, body: Record<string, unknown
   const snd1 = entityId("sound", `sgs_1_${q}`);
   const snd2 = entityId("sound", `sgs_2_${q}`);
 
+  const sustainedStartUs = Math.max(0, clickUs - 620_000);
+  const isOtherSource = mode === "other_source" || mode === "peel_residual";
+
   session.publishProposals([
     {
       id: propId,
@@ -758,10 +774,12 @@ function publishMockSoundGuess(rec: MockSongRecord, body: Record<string, unknown
                   {
                     kind: "upsert_sound",
                     id: snd2,
-                    startUs: us(clickUs - 4_000),
+                    startUs: us(sustainedStartUs),
                     endUs: us(clickUs + 280_000),
                     endKind: "observed",
-                    anchors: [{ atUs: us(clickUs), role: "p_center", confidence: 0.83 }],
+                    anchors: [
+                      { atUs: us(sustainedStartUs), role: "harmonic_change", confidence: 0.83 },
+                    ],
                   },
                 ],
               },
@@ -775,7 +793,7 @@ function publishMockSoundGuess(rec: MockSongRecord, body: Record<string, unknown
   rec.registry.activeSoundProposal = {
     proposalId: propId,
     clickUs,
-    windowStartUs: winStartUs,
+    windowStartUs: Math.min(winStartUs, sustainedStartUs),
     windowEndUs: winEndUs,
     rejectedCandidateIds: rejected,
     ...(mode ? { refineMode: mode } : {}),
@@ -785,7 +803,7 @@ function publishMockSoundGuess(rec: MockSongRecord, body: Record<string, unknown
     proposalId: propId,
     versionIndex: 1,
     kind: "single",
-    label: mode === "peel_residual" ? "Synth stab underlayer" : "Punchy kick drum",
+    label: isOtherSource ? "Synth stab underlayer" : "Punchy kick drum",
     confidence: 0.91,
     auditionCandidateId: `cand_v1_${q}`,
     canSplitSublayers: true,
@@ -801,7 +819,7 @@ function publishMockSoundGuess(rec: MockSongRecord, body: Record<string, unknown
     confidence: 0.83,
     auditionCandidateId: `cand_v2_${q}`,
     canSplitSublayers: true,
-    startUs: clickUs - 4_000,
+    startUs: sustainedStartUs,
     endUs: clickUs + 280_000,
   });
   rec.registry.soundOffers.set(off1, {
@@ -810,7 +828,7 @@ function publishMockSoundGuess(rec: MockSongRecord, body: Record<string, unknown
     soundId: snd1,
     candidateId: `cand_v1_${q}`,
     auditionCandidateId: `cand_v1_${q}`,
-    label: mode === "peel_residual" ? "Synth stab underlayer" : "Punchy kick drum",
+    label: isOtherSource ? "Synth stab underlayer" : "Punchy kick drum",
     kind: "single",
     startUs: clickUs - 8_000,
     endUs: clickUs + 160_000,
@@ -828,10 +846,17 @@ function publishMockSoundGuess(rec: MockSongRecord, body: Record<string, unknown
     auditionCandidateId: `cand_v2_${q}`,
     label: "Sustained pad chord",
     kind: "compound",
-    startUs: clickUs - 4_000,
+    startUs: sustainedStartUs,
     endUs: clickUs + 280_000,
     endKind: "observed",
-    anchors: [{ atUs: clickUs, timeSec: clickUs / 1e6, role: "p_center", confidence: 0.83 }],
+    anchors: [
+      {
+        atUs: sustainedStartUs,
+        timeSec: sustainedStartUs / 1e6,
+        role: "harmonic_change",
+        confidence: 0.83,
+      },
+    ],
     canSplitSublayers: true,
   });
 
@@ -1104,6 +1129,8 @@ describe("TempoWorkspace v2 interactive UI", () => {
       overrideHeardAt: undefined,
       overrideAudioFrames: null,
       soundAuditionPlays: 0,
+      sourcePlaybackRates: [],
+      lastActiveSource: null,
     });
 
     vi.stubGlobal(
@@ -1303,6 +1330,44 @@ describe("TempoWorkspace v2 interactive UI", () => {
               ...buildPayload(rec),
               proposalId,
               generation: rec.guessCounter,
+            });
+          }
+
+          if (rest === "sounds/reconstruct" && method === "POST") {
+            openMockSong(rec);
+            if (typeof body.soundId === "string" && body.soundId) {
+              const sId = body.soundId as SoundId;
+              const existing = rec.registry.soundEntities.get(sId);
+              if (existing) {
+                rec.registry.soundEntities.set(sId, { ...existing, hasSynthPattern: true });
+              }
+              return jsonRes({
+                ...buildPayload(rec),
+                reconstruct: {
+                  targetKind: "sound",
+                  soundId: sId,
+                  auditionCandidateId: existing?.auditionCandidateId ?? "cand_synth_snd",
+                  startUs: Number(body.startUs ?? 1_990_000),
+                  endUs: Number(body.endUs ?? 2_200_000),
+                  hasSynthPattern: true,
+                },
+              });
+            }
+            const gId = String(body.groupId ?? "") as OfferGroupId;
+            const gMeta = rec.registry.soundGroups.get(gId);
+            if (gMeta) {
+              rec.registry.soundGroups.set(gId, { ...gMeta, hasSynthPattern: true });
+            }
+            return jsonRes({
+              ...buildPayload(rec),
+              reconstruct: {
+                targetKind: "candidate",
+                groupId: gId,
+                auditionCandidateId: gMeta?.auditionCandidateId ?? "cand_synth_grp",
+                startUs: Number(body.startUs ?? gMeta?.startUs ?? 1_990_000),
+                endUs: Number(body.endUs ?? gMeta?.endUs ?? 2_200_000),
+                hasSynthPattern: true,
+              },
             });
           }
 
@@ -1603,7 +1668,7 @@ describe("TempoWorkspace v2 interactive UI", () => {
     );
   });
 
-  it("supports Sound-Source Guessing (#2): click-to-guess, 1..K version switch & Solo/Residual/Mix audition, Peel / Not This + Reset Peel, Split Layers (Accept All Voices), [start,end] bar refit, and Unified Snap Key (S)", async () => {
+  it("supports Two-Phase Sound Workflow (#2): click-to-guess with started -0.62s badge, Span/Focus/Synth/Mix audition, Other Source / Not This + Reset Excluded, Phase-2 Reconstruct Pattern (Synth), Split Layers, [start,end] bar refit, and Unified Snap Key (S)", async () => {
     await mountWorkspace();
     const song1 = requireSong("01-campanella-a1b2c3d4");
 
@@ -1616,6 +1681,7 @@ describe("TempoWorkspace v2 interactive UI", () => {
     expect(soundInspector).not.toBeNull();
     expect(soundBar?.textContent).toContain("Punchy kick drum");
     expect(soundBar?.textContent).toContain("Sustained pad chord");
+    expect(soundBar?.textContent).toContain("started −0.62s");
 
     const combinedGuessText = `${soundBar?.textContent ?? ""} ${soundInspector?.textContent ?? ""}`;
     expect(combinedGuessText).not.toContain("cand_");
@@ -1623,34 +1689,48 @@ describe("TempoWorkspace v2 interactive UI", () => {
     expect(combinedGuessText).not.toContain("sgg_");
     expect(combinedGuessText).not.toContain("sgp_");
     expect(combinedGuessText).not.toContain("sound:");
+    expect(combinedGuessText.toLowerCase()).not.toContain("unexplained residual");
 
+    // Phase 1 plays native-rate Span immediately from in-memory mixChannels (0 ms lag) while prefetching Focus & Mix!
     expect(engineSpy.soundAuditionPlays).toBeGreaterThanOrEqual(1);
     expect(song1.soundAuditionCalls.map((c) => c.mode)).toEqual(
-      expect.arrayContaining(["solo", "residual", "mix"]),
+      expect.arrayContaining(["solo", "mix"]),
     );
 
     const playsBeforeV2 = engineSpy.soundAuditionPlays;
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "2" }));
     await flushUi();
     expect(soundInspector?.textContent).toContain("Sustained pad chord");
+    expect(soundInspector?.textContent).toContain("started −0.62s");
     expect(engineSpy.soundAuditionPlays).toBeGreaterThan(playsBeforeV2);
 
-    const residualBtn = Array.from(
+    const focusBtn = Array.from(
       container.querySelectorAll('.tempo-sound-bar [aria-label="Sound audition mode"] button'),
-    ).find((b) => b.textContent?.trim() === "Residual") as HTMLButtonElement;
-    residualBtn.click();
+    ).find((b) => b.textContent?.trim() === "Focus") as HTMLButtonElement;
+    focusBtn.click();
     await flushUi();
-    expect(residualBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(focusBtn.getAttribute("aria-pressed")).toBe("true");
 
-    const peelBtn = Array.from(container.querySelectorAll(".tempo-sound-bar button")).find(
-      (b) => b.textContent?.trim() === "Peel / Not This",
+    // Optional Phase 2: Reconstruct Pattern (Synth) switches to Synth mode and plays reconstructed pattern!
+    const reconBtn = Array.from(container.querySelectorAll(".tempo-sound-bar button")).find((b) =>
+      b.textContent?.includes("Reconstruct Pattern (Synth)"),
     ) as HTMLButtonElement;
-    peelBtn.click();
+    expect(reconBtn).toBeDefined();
+    reconBtn.click();
+    await flushUi();
+    expect(song1.soundAuditionCalls.some((c) => c.mode === "synth")).toBe(true);
+
+    const otherSourceBtn = Array.from(container.querySelectorAll(".tempo-sound-bar button")).find(
+      (b) => b.textContent?.trim() === "Other Source / Not This",
+    ) as HTMLButtonElement;
+    otherSourceBtn.click();
     await flushUi();
     expect(container.querySelector(".tempo-sound-bar")?.textContent).toContain(
       "Synth stab underlayer",
     );
-    expect(container.querySelector(".tempo-sound-bar")?.textContent).toContain("Reset Peel (1)");
+    expect(container.querySelector(".tempo-sound-bar")?.textContent).toContain(
+      "Reset Excluded (1)",
+    );
 
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "s" }));
     await flushUi();
@@ -2188,5 +2268,257 @@ describe("TempoWorkspace v2 interactive UI", () => {
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "g" }));
     await flushUi();
     expect(engineSpy.playing).toBe(false);
+  });
+
+  it("enforces Universal Audition Principles (rate 0.5x -> 0.25x live update + synchronized playheadMotion) and zero-flicker optimistic [start, end] refit ignoring stale responses", async () => {
+    await mountWorkspace();
+    const song1 = requireSong("01-campanella-a1b2c3d4");
+
+    // Set global playback rate to 0.5x BEFORE guessing a sound
+    const rateHalfBtn = Array.from(container.querySelectorAll(".tempo-rate-segmented button")).find(
+      (b) => b.textContent?.trim() === "0.5×",
+    ) as HTMLButtonElement;
+    rateHalfBtn.click();
+    await flushUi();
+
+    stageHook.emit?.("guess-sound", 2.0);
+    await flushUi();
+
+    // Audition starts immediately at 0.5x with live playheadMotion speed === 0.5!
+    expect(engineSpy.sourcePlaybackRates.at(-1)).toBe(0.5);
+    const motionAtHalf = (stageHook.props.playheadMotion ?? stageHook.props["playhead-motion"]) as
+      | { speed: number; holdMs: number; firstEndMs: number }
+      | undefined;
+    expect(motionAtHalf).toBeDefined();
+    expect(motionAtHalf?.speed).toBe(0.5);
+
+    // Dynamically change rate to 0.25x MID-AUDITION -> updates activeSource.playbackRate.value & re-anchors playheadMotion!
+    const rateQuarterBtn = Array.from(
+      container.querySelectorAll(".tempo-rate-segmented button"),
+    ).find((b) => b.textContent?.trim() === "0.25×") as HTMLButtonElement;
+    rateQuarterBtn.click();
+    await flushUi();
+
+    expect(engineSpy.lastActiveSource?.playbackRate.value).toBe(0.25);
+    const motionAtQuarter = (stageHook.props.playheadMotion ??
+      stageHook.props["playhead-motion"]) as { speed: number } | undefined;
+    expect(motionAtQuarter?.speed).toBe(0.25);
+
+    // Inline semantic snap chips appear for candidate_start; clicking one snaps immediately!
+    const snapChip = container.querySelector(".tempo-snap-chip-stub") as HTMLButtonElement | null;
+    expect(snapChip).not.toBeNull();
+    snapChip?.click();
+    await flushUi();
+    expect(song1.snapBarCalls.at(-1)?.kind).toBe("candidate_start");
+
+    // Out-of-order refit responses: drag #1 resolves AFTER drag #2 -> zero snap-back flicker!
+    const baseFetch = globalThis.fetch;
+    const deferredRefits: Array<() => void> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl = typeof input === "string" ? input : input.toString();
+        if (rawUrl.includes("/sounds/refit")) {
+          await new Promise<void>((resolve) => {
+            deferredRefits.push(resolve);
+          });
+        }
+        return await baseFetch(input, init);
+      }),
+    );
+
+    // Drag #1 (to [1.91s, 2.20s])
+    stageHook.emit?.("refit-candidate-span", 1_910_000, 2_200_000, "start");
+    await nextTick();
+    expect(
+      (
+        (stageHook.props.activeSoundPreview ?? stageHook.props["active-sound-preview"]) as {
+          startUs: number;
+        }
+      ).startUs,
+    ).toBe(1_910_000);
+
+    // Drag #2 immediately after (to [1.85s, 2.28s]) BEFORE drag #1 resolves!
+    stageHook.emit?.("refit-candidate-span", 1_850_000, 2_280_000, "end");
+    await nextTick();
+    expect(
+      (stageHook.props.activeSoundPreview ?? stageHook.props["active-sound-preview"]) as {
+        startUs: number;
+        endUs: number;
+      },
+    ).toMatchObject({ startUs: 1_850_000, endUs: 2_280_000 });
+
+    // Resolve drag #2 FIRST, then stale drag #1 SECOND -> state stays at [1.85s, 2.28s]!
+    expect(deferredRefits.length).toBe(2);
+    deferredRefits[1]?.();
+    await flushUi();
+    deferredRefits[0]?.();
+    await flushUi();
+
+    const finalPreview = (stageHook.props.activeSoundPreview ??
+      stageHook.props["active-sound-preview"]) as { startUs: number; endUs: number };
+    expect(finalPreview.startUs).toBe(1_850_000);
+    expect(finalPreview.endUs).toBe(2_280_000);
+  });
+
+  it("renders TempoStage Sound spans with zero internal anchor dashed-line clutter and shows <= 4 semantic snap chips on focused Sound/Candidate bars", async () => {
+    const RealTempoStage = (
+      await vi.importActual<{ default: ReturnType<typeof defineComponent> }>("./TempoStage.vue")
+    ).default;
+
+    let dashedCalls = 0;
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => {
+      return {
+        canvas: { width: 800, height: 320 },
+        save() {},
+        restore() {},
+        scale() {},
+        clearRect() {},
+        fillRect() {},
+        strokeRect() {},
+        beginPath() {},
+        closePath() {},
+        moveTo() {},
+        lineTo() {},
+        arc() {},
+        quadraticCurveTo() {},
+        fill() {},
+        stroke() {},
+        clip() {},
+        rect() {},
+        setLineDash(segments: number[]) {
+          if (segments.length > 0) dashedCalls += 1;
+        },
+        fillText() {},
+        measureText: (t: string) => ({ width: t.length * 6 }),
+        createLinearGradient: () => ({ addColorStop() {} }),
+        putImageData() {},
+        createImageData: (w: number, h: number) => ({
+          width: w,
+          height: h,
+          data: new Uint8ClampedArray(w * h * 4),
+        }),
+      } as unknown as RenderingContext;
+    }) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+    class SilentSpecWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      postMessage() {}
+      terminate() {}
+    }
+    vi.stubGlobal("Worker", SilentSpecWorker);
+
+    const stubBuf = {
+      numberOfChannels: 1,
+      sampleRate: 44_100,
+      length: 44_100 * 4,
+      duration: 4,
+      getChannelData: () => new Float32Array(44_100 * 4),
+    } as unknown as AudioBuffer;
+
+    const stageHost = document.createElement("div");
+    document.body.appendChild(stageHost);
+    const { ref: vueRef } = await import("vue");
+    const rSnaps = vueRef<LandmarkSnapOption[]>([]);
+    const emittedSnaps: LandmarkSnapOption[] = [];
+
+    const stageApp = createApp({
+      setup() {
+        return () =>
+          h(RealTempoStage, {
+            buffer: stubBuf,
+            bounds: { startMs: 0, endMs: 4000 },
+            view: { startMs: 0, msPerPx: 5 },
+            visualMode: "wave",
+            segments: [],
+            spans: [],
+            beats: [],
+            unbeats: [],
+            sounds: [],
+            gridFit: [],
+            selection: { kind: "none" },
+            activeSoundPreview: {
+              groupId: "sgg_test",
+              label: "Sustained Chord (A3+C#4+E4)",
+              startUs: 1_000_000,
+              endUs: 2_000_000,
+              activeBar: "start",
+              anchors: [
+                { role: "transient_attack", atUs: 1_000_000, timeSec: 1.0, confidence: 0.95 },
+                { role: "p_center", atUs: 1_120_000, timeSec: 1.12, confidence: 0.88 },
+                { role: "harmonic_change", atUs: 1_340_000, timeSec: 1.34, confidence: 0.85 },
+                { role: "harmonic_change", atUs: 1_580_000, timeSec: 1.58, confidence: 0.82 },
+                { role: "release", atUs: 1_990_000, timeSec: 1.99, confidence: 0.9 },
+              ],
+            },
+            activeRange: null,
+            snapCandidates: rSnaps.value,
+            offerPreview: null,
+            abComparing: false,
+            playheadMs: 1000,
+            loopRegion: { startMs: 0, endMs: 0 },
+            looping: false,
+            onApplySnap: (cand: LandmarkSnapOption) => emittedSnaps.push(cand),
+          });
+      },
+    });
+
+    try {
+      stageApp.mount(stageHost);
+      await flushUi();
+
+      // Zero dashed lines despite 5 internal anchors on activeSoundPreview!
+      expect(dashedCalls).toBe(0);
+      expect(stageHost.querySelector(".tempo-snap-strip")).toBeNull();
+
+      // Provide 3 semantic snap options -> inline floating snap strip renders with <- / -> chips!
+      rSnaps.value = [
+        {
+          id: "s1",
+          role: "transient_attack",
+          atUs: 984_000,
+          targetSec: 0.984,
+          deltaMs: -16,
+          confidence: 0.91,
+          label: "Prev attack",
+        },
+        {
+          id: "s2",
+          role: "transient_attack",
+          atUs: 1_004_000,
+          targetSec: 1.004,
+          deltaMs: 4,
+          confidence: 0.95,
+          label: "Attack transient",
+        },
+        {
+          id: "s3",
+          role: "harmonic_change",
+          atUs: 1_022_000,
+          targetSec: 1.022,
+          deltaMs: 22,
+          confidence: 0.88,
+          label: "Chord entry",
+        },
+      ];
+      await flushUi();
+
+      const chips = stageHost.querySelectorAll(".tempo-snap-chip");
+      expect(chips.length).toBe(3);
+      expect(chips[0]?.textContent).toContain("←");
+      expect(chips[0]?.textContent).toContain("Prev attack");
+      expect(chips[1]?.textContent).toContain("→");
+      expect(chips[1]?.textContent).toContain("Attack transient");
+
+      (chips[1] as HTMLButtonElement).click();
+      await flushUi();
+      expect(emittedSnaps).toHaveLength(1);
+      expect(emittedSnaps[0]?.atUs).toBe(1_004_000);
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+      stageApp.unmount();
+      stageHost.remove();
+    }
   });
 });

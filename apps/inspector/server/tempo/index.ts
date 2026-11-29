@@ -903,11 +903,141 @@ function normalizeSnapRole(role: string | undefined): SnapRole {
   return "transient_attack";
 }
 
-function landmarkLabelForRole(role: SnapRole): string {
+function landmarkLabelForRole(role: SnapRole, targetKind?: string, deltaUs = 0): string {
+  if (targetKind === "sound_start" || targetKind === "candidate_start") {
+    if (role === "transient_attack") return deltaUs < 0 ? "Prev attack" : "Attack transient";
+    if (role === "p_center") return deltaUs < 0 ? "Prev swell" : "Entry swell";
+    if (role === "harmonic_change") return "Chord entry";
+    return "Attack transient";
+  }
+  if (targetKind === "sound_end" || targetKind === "candidate_end") {
+    if (role === "release") return "Decay end";
+    if (role === "harmonic_change") return "Harmony handoff";
+    if (role === "transient_attack") return "Next transient";
+    return "Tail end";
+  }
   if (role === "transient_attack") return "Transient attack";
   if (role === "p_center") return "Perceptual center";
   if (role === "harmonic_change") return "Harmonic change";
   return "Sound release";
+}
+
+export type SnapTargetBarKind =
+  | "beat"
+  | "boundary"
+  | "sound_start"
+  | "sound_end"
+  | "candidate_start"
+  | "candidate_end";
+
+/**
+ * Curates at most 2 preceding (`←`) and 2 succeeding (`→`) semantically clear snap options
+ * (`<= 4` total, minimum `15 ms` apart) tailored to `targetKind` (`start` vs `end` vs `beat`).
+ */
+export function curateSemanticSnapOptions(
+  rawLandmarks: readonly SnapCandidate[],
+  originUs: number,
+  options: {
+    targetKind?: SnapTargetBarKind | undefined;
+    startUs?: number | undefined;
+    endUs?: number | undefined;
+    minSpacingUs?: number | undefined;
+    generation?: number | undefined;
+  } = {},
+): LandmarkSnapOptionView[] {
+  const targetKind = options.targetKind;
+  const minSpacingUs = Math.max(1_000, options.minSpacingUs ?? 15_000);
+  const gen = options.generation ?? 1;
+  const isStart = targetKind === "sound_start" || targetKind === "candidate_start";
+  const isEnd = targetKind === "sound_end" || targetKind === "candidate_end";
+
+  let filtered = rawLandmarks.filter((c) => {
+    const atUs = Number(c.atUs);
+    if (!Number.isFinite(atUs)) return false;
+    if ((isStart || isEnd) && Math.abs(atUs - originUs) < 500) return false;
+    if (isStart) {
+      if (c.role === "release") return false;
+      if (options.endUs !== undefined && atUs > options.endUs - 10_000) return false;
+    } else if (isEnd) {
+      if (options.startUs !== undefined && atUs <= options.startUs + 10_000) return false;
+      if (c.role === "p_center") return false;
+    }
+    return true;
+  });
+
+  if (isEnd && filtered.length === 0) {
+    filtered = rawLandmarks.filter((c) => {
+      const atUs = Number(c.atUs);
+      return (
+        Number.isFinite(atUs) &&
+        Math.abs(atUs - originUs) >= 500 &&
+        (options.startUs === undefined || atUs > options.startUs + 10_000)
+      );
+    });
+  }
+
+  const preceding = filtered
+    .filter((c) => Number(c.atUs) < originUs)
+    .sort(
+      (a, b) =>
+        originUs - Number(a.atUs) - (originUs - Number(b.atUs)) || b.confidence - a.confidence,
+    );
+  const succeeding = filtered
+    .filter((c) => Number(c.atUs) >= originUs)
+    .sort(
+      (a, b) =>
+        Number(a.atUs) - originUs - (Number(b.atUs) - originUs) || b.confidence - a.confidence,
+    );
+
+  const chosen: SnapCandidate[] = [];
+  const canAcceptAt = (atUs: number) =>
+    chosen.every((existing) => Math.abs(Number(existing.atUs) - atUs) >= minSpacingUs);
+
+  let preCount = 0;
+  for (const cand of preceding) {
+    if (preCount >= 2) break;
+    const atUs = Number(cand.atUs);
+    if (canAcceptAt(atUs)) {
+      chosen.push(cand);
+      preCount += 1;
+    }
+  }
+
+  let postCount = 0;
+  for (const cand of succeeding) {
+    if (postCount >= 2) break;
+    const atUs = Number(cand.atUs);
+    if (canAcceptAt(atUs)) {
+      chosen.push(cand);
+      postCount += 1;
+    }
+  }
+
+  if (isStart || isEnd) {
+    chosen.sort((a, b) => Number(a.atUs) - Number(b.atUs));
+  } else {
+    chosen.sort(
+      (a, b) =>
+        Math.abs(Number(a.atUs) - originUs) - Math.abs(Number(b.atUs) - originUs) ||
+        b.confidence - a.confidence,
+    );
+  }
+
+  return chosen.slice(0, 4).map((c, idx) => {
+    const atUs = Number(c.atUs);
+    const deltaUs = atUs - originUs;
+    return {
+      id: `lm_${gen}_${idx + 1}`,
+      role: c.role,
+      atUs,
+      targetSec: usToSec(c.atUs),
+      deltaMs: Number((deltaUs / 1000).toFixed(2)),
+      confidence: c.confidence,
+      label: landmarkLabelForRole(c.role, targetKind, deltaUs),
+      ...(c.soundId !== undefined ? { soundId: c.soundId } : {}),
+      ...(c.spanEndUs !== undefined ? { spanEndUs: Number(c.spanEndUs) } : {}),
+    };
+  });
 }
 
 function cleanCharacteristics(
@@ -1358,8 +1488,18 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
           };
         };
 
-        for (let vIdx = 0; vIdx < guessed.versions.length; vIdx += 1) {
-          const ver = guessed.versions[vIdx]!;
+        const cleanVersions = guessed.versions
+          .filter(
+            (ver) =>
+              ver.kind !== "residual_complement" &&
+              !/unexplained residual|background residual/i.test(ver.label),
+          )
+          .slice(0, 5);
+        const effectiveVersions =
+          cleanVersions.length > 0 ? cleanVersions : guessed.versions.slice(0, 5);
+
+        for (let vIdx = 0; vIdx < effectiveVersions.length; vIdx += 1) {
+          const ver = effectiveVersions[vIdx]!;
           const groupId = entityId("offer_group", `sgg_${tag}_${vIdx + 1}`);
           const offers: OfferDraft[] = [];
           for (let iIdx = 0; iIdx < ver.items.length; iIdx += 1) {
@@ -3175,7 +3315,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
     const windowStartUs =
       body.windowStartUs !== undefined
         ? Math.max(0, Math.round(parseFiniteNumber(body.windowStartUs, "windowStartUs")))
-        : Math.max(0, clickUs - 250_000);
+        : Math.max(0, clickUs - 1_800_000);
     const windowEndUs =
       body.windowEndUs !== undefined
         ? Math.min(
@@ -3185,7 +3325,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
               Math.round(parseFiniteNumber(body.windowEndUs, "windowEndUs")),
             ),
           )
-        : Math.min(durUs, Math.max(windowStartUs + 40_000, clickUs + 650_000));
+        : Math.min(durUs, Math.max(windowStartUs + 40_000, clickUs + 2_500_000));
 
     const clampedStartUs =
       typeof body.clampedStartUs === "number" && Number.isFinite(body.clampedStartUs)
@@ -3605,6 +3745,172 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
     };
   }
 
+  async function handleSoundReconstructRequest(
+    host: SongSessionHost,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+    guard?: CapturedWorkspaceGuard,
+  ): Promise<Record<string, unknown>> {
+    assertHostMatchesLiveWorkspace(host, guard);
+    const session = await ensureSessionBound(host, signal, guard);
+    assertHostMatchesLiveWorkspace(host, guard);
+
+    const st = session.getState();
+    const song = store.getSong(host.songId);
+
+    const otherAccepted = Array.from(st.sounds.values())
+      .filter((s) => s.provenance.kind !== "import" && s.id !== body.soundId)
+      .map((s) => ({
+        id: s.id,
+        startUs: Number(s.startUs),
+        endUs: Number(s.endUs),
+        pitchHz: s.characteristics?.pitchHz ?? null,
+      }));
+
+    // Case 1: Phase-2 pattern reconstruction on an ACCEPTED Sound (`soundId`)
+    if (typeof body.soundId === "string" && st.sounds.has(body.soundId as SoundId)) {
+      const soundId = body.soundId as SoundId;
+      const snd = st.sounds.get(soundId)!;
+      const prevMeta = host.registry.soundEntities.get(soundId);
+      const startUs =
+        typeof body.startUs === "number" && Number.isFinite(body.startUs)
+          ? Math.round(body.startUs)
+          : Number(snd.startUs);
+      const endUs =
+        typeof body.endUs === "number" && Number.isFinite(body.endUs)
+          ? Math.round(body.endUs)
+          : Number(snd.endUs);
+
+      const recon = await daemon.reconstructSoundPattern(
+        {
+          audioPath: song.audioPath,
+          candidateId: prevMeta?.auditionCandidateId ?? prevMeta?.candidateId,
+          soundId,
+          startUs,
+          endUs,
+          acceptedSounds: otherAccepted,
+          audioHash: song.audioSha256 || undefined,
+        },
+        signal,
+      );
+      signal?.throwIfAborted?.();
+      assertHostMatchesLiveWorkspace(host, guard);
+
+      const auditionCandidateId = recon.auditionCandidateId ?? recon.candidateId;
+      host.recordSoundEntityMeta({
+        soundId,
+        candidateId: recon.candidateId,
+        auditionCandidateId,
+        hasSynthPattern: true,
+        label: prevMeta?.label ?? recon.label ?? "Accepted sound",
+        kind: prevMeta?.kind ?? "single",
+        canSplitSublayers: prevMeta?.canSplitSublayers ?? true,
+      });
+
+      await host.flushTrace();
+      const payload = await buildSongSessionPayload(host);
+      return {
+        ...payload,
+        reconstruct: {
+          targetKind: "sound",
+          soundId,
+          auditionCandidateId,
+          startUs: recon.startUs,
+          endUs: recon.endUs,
+          hasSynthPattern: true,
+        },
+      };
+    }
+
+    // Case 2: Phase-2 pattern reconstruction on an ACTIVE candidate (`groupId` / `offerId`)
+    const activeMeta = host.registry.activeSoundProposal;
+    const activeProp = activeMeta ? st.offerProposals.get(activeMeta.proposalId) : undefined;
+    if (!activeMeta || !activeProp) {
+      throw new Error("Select a sound or candidate version before reconstructing its pattern.");
+    }
+    const targetGroupId =
+      typeof body.groupId === "string" && body.groupId.length > 0
+        ? (body.groupId as OfferGroupId)
+        : activeProp.groups[0]?.id;
+    const targetOfferId =
+      typeof body.offerId === "string" && body.offerId.length > 0
+        ? (body.offerId as OfferId)
+        : undefined;
+    if (!targetGroupId) {
+      throw new Error("Candidate version is no longer active.");
+    }
+    const grpMeta = host.registry.soundGroups.get(targetGroupId);
+    const offMeta = targetOfferId ? host.registry.soundOffers.get(targetOfferId) : undefined;
+    const candidateId =
+      offMeta?.auditionCandidateId ?? offMeta?.candidateId ?? grpMeta?.auditionCandidateId;
+    const startUs =
+      typeof body.startUs === "number" && Number.isFinite(body.startUs)
+        ? Math.round(body.startUs)
+        : (offMeta?.startUs ?? grpMeta?.startUs ?? 0);
+    const endUs =
+      typeof body.endUs === "number" && Number.isFinite(body.endUs)
+        ? Math.round(body.endUs)
+        : (offMeta?.endUs ?? grpMeta?.endUs ?? startUs + 200_000);
+
+    const recon = await daemon.reconstructSoundPattern(
+      {
+        audioPath: song.audioPath,
+        candidateId,
+        startUs,
+        endUs,
+        acceptedSounds: otherAccepted,
+        audioHash: song.audioSha256 || undefined,
+      },
+      signal,
+    );
+    signal?.throwIfAborted?.();
+    assertHostMatchesLiveWorkspace(host, guard);
+
+    const auditionCandidateId = recon.auditionCandidateId ?? recon.candidateId;
+    if (offMeta && targetOfferId) {
+      host.registry.soundOffers.set(targetOfferId, {
+        ...offMeta,
+        candidateId: recon.candidateId,
+        auditionCandidateId,
+        hasSynthPattern: true,
+      });
+    }
+    if (grpMeta) {
+      const targetGrp = activeProp.groups.find((g) => g.id === targetGroupId);
+      const isSingleOffer = !targetGrp || targetGrp.offerIds.length <= 1;
+      host.registry.soundGroups.set(targetGroupId, {
+        ...grpMeta,
+        ...(isSingleOffer ? { auditionCandidateId } : {}),
+        hasSynthPattern: true,
+      });
+      if (isSingleOffer && targetGrp?.offerIds[0]) {
+        const singleOff = host.registry.soundOffers.get(targetGrp.offerIds[0]);
+        if (singleOff) {
+          host.registry.soundOffers.set(targetGrp.offerIds[0], {
+            ...singleOff,
+            candidateId: recon.candidateId,
+            auditionCandidateId,
+            hasSynthPattern: true,
+          });
+        }
+      }
+    }
+
+    const payload = await buildSongSessionPayload(host);
+    return {
+      ...payload,
+      reconstruct: {
+        targetKind: "candidate",
+        groupId: targetGroupId,
+        ...(targetOfferId ? { offerId: targetOfferId } : {}),
+        auditionCandidateId,
+        startUs: recon.startUs,
+        endUs: recon.endUs,
+        hasSynthPattern: true,
+      },
+    };
+  }
+
   async function handleSnapBarRequest(
     host: SongSessionHost,
     body: Record<string, unknown>,
@@ -3627,6 +3933,38 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
     if (rawKind === "candidate_start" || rawKind === "candidate_end") {
       const curStartUs = Math.round(parseFiniteNumber(body.startUs, "startUs"));
       const curEndUs = Math.round(parseFiniteNumber(body.endUs, "endUs"));
+      const minAllowed = rawKind === "candidate_start" ? 0 : curStartUs + 10_000;
+      const maxAllowed = rawKind === "candidate_start" ? curEndUs - 10_000 : durUs;
+
+      if (body.candidate && typeof body.candidate === "object") {
+        const rawCand = body.candidate as Record<string, unknown>;
+        const chosenRawUs =
+          rawCand.atUs !== undefined
+            ? Math.round(parseFiniteNumber(rawCand.atUs, "candidate.atUs"))
+            : Math.round(parseFiniteNumber(rawCand.targetSec, "candidate.targetSec") * 1_000_000);
+        const chosenAtUs = Math.min(maxAllowed, Math.max(minAllowed, chosenRawUs));
+        const role = normalizeSnapRole(typeof rawCand.role === "string" ? rawCand.role : undefined);
+        const nextStartUs = rawKind === "candidate_start" ? chosenAtUs : curStartUs;
+        const nextEndUs = rawKind === "candidate_end" ? chosenAtUs : curEndUs;
+        const refittedPayload = await handleSoundRefitRequest(
+          host,
+          {
+            groupId: body.groupId,
+            offerId: body.offerId,
+            startUs: nextStartUs,
+            endUs: nextEndUs,
+          },
+          signal,
+          guard,
+        );
+        return {
+          ...refittedPayload,
+          snapped: true,
+          atUs: chosenAtUs,
+          role,
+        };
+      }
+
       const originUs = rawKind === "candidate_start" ? curStartUs : curEndUs;
       const winLo = Math.max(0, originUs - maxDistanceUs);
       const winHi = Math.min(durUs, originUs + maxDistanceUs);
@@ -3638,20 +3976,27 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
       });
       signal?.throwIfAborted?.();
       const pool = lmRun.outputs.landmarks ?? [];
-      const minAllowed = rawKind === "candidate_start" ? 0 : curStartUs + 5_000;
-      const maxAllowed = rawKind === "candidate_start" ? curEndUs - 5_000 : durUs;
-      const valid = pool
-        .filter(
-          (c) =>
-            c.atUs >= minAllowed &&
-            c.atUs <= maxAllowed &&
-            Math.abs(Number(c.atUs) - originUs) <= maxDistanceUs,
-        )
-        .sort(
-          (a, b) =>
-            Math.abs(Number(a.atUs) - originUs) - Math.abs(Number(b.atUs) - originUs) ||
-            b.confidence - a.confidence,
-        );
+      const semantic = pool.filter((c) => {
+        const at = Number(c.atUs);
+        if (at < minAllowed || at > maxAllowed || Math.abs(at - originUs) > maxDistanceUs)
+          return false;
+        if (rawKind === "candidate_start") return c.role !== "release";
+        return c.role !== "p_center";
+      });
+      const valid = (
+        semantic.length > 0
+          ? semantic
+          : pool.filter(
+              (c) =>
+                Number(c.atUs) >= minAllowed &&
+                Number(c.atUs) <= maxAllowed &&
+                Math.abs(Number(c.atUs) - originUs) <= maxDistanceUs,
+            )
+      ).sort(
+        (a, b) =>
+          Math.abs(Number(a.atUs) - originUs) - Math.abs(Number(b.atUs) - originUs) ||
+          b.confidence - a.confidence,
+      );
       const best = valid[0];
       if (!best) {
         const payload = await buildSongSessionPayload(host);
@@ -3717,6 +4062,34 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
           ...(soundId ? { soundId } : {}),
         },
       });
+      if (snapRes.snapped && (bar.kind === "sound_start" || bar.kind === "sound_end")) {
+        const updatedSound = session.getState().sounds.get(bar.id);
+        if (updatedSound) {
+          const song = store.getSong(host.songId);
+          const prevMeta = host.registry.soundEntities.get(bar.id);
+          try {
+            const refitted = await daemon.refitSoundSpan(
+              {
+                audioPath: song.audioPath,
+                soundId: bar.id,
+                startUs: Number(updatedSound.startUs),
+                endUs: Number(updatedSound.endUs),
+                sourceCandidateId: prevMeta?.candidateId ?? prevMeta?.auditionCandidateId,
+                audioHash: song.audioSha256 || undefined,
+              },
+              signal,
+            );
+            host.recordSoundEntityMeta({
+              soundId: bar.id,
+              candidateId: refitted.candidateId,
+              auditionCandidateId: refitted.auditionCandidateId ?? refitted.candidateId,
+              label: prevMeta?.label ?? refitted.label ?? "Accepted sound",
+              kind: prevMeta?.kind ?? "single",
+              canSplitSublayers: prevMeta?.canSplitSublayers ?? true,
+            });
+          } catch {}
+        }
+      }
       await host.flushTrace();
       const payload = await buildSongSessionPayload(host);
       return {
@@ -4316,25 +4689,39 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
                 }));
               }
               reassertRequestWorkspace(wsGuard);
-              const sorted: LandmarkSnapOptionView[] = rawLandmarks
-                .slice()
-                .sort(
-                  (a, b) =>
-                    Math.abs(Number(a.atUs) - originUs) - Math.abs(Number(b.atUs) - originUs) ||
-                    b.confidence - a.confidence,
-                )
-                .slice(0, 6)
-                .map((c, idx) => ({
-                  id: `lm_${gen}_${idx + 1}`,
-                  role: c.role,
-                  atUs: Number(c.atUs),
-                  targetSec: usToSec(c.atUs),
-                  deltaMs: Number(((Number(c.atUs) - originUs) / 1000).toFixed(2)),
-                  confidence: c.confidence,
-                  label: landmarkLabelForRole(c.role),
-                  ...(c.soundId !== undefined ? { soundId: c.soundId } : {}),
-                  ...(c.spanEndUs !== undefined ? { spanEndUs: Number(c.spanEndUs) } : {}),
-                }));
+              const validTargetKinds = new Set<SnapTargetBarKind>([
+                "beat",
+                "boundary",
+                "sound_start",
+                "sound_end",
+                "candidate_start",
+                "candidate_end",
+              ]);
+              const targetKind =
+                typeof body.targetKind === "string" &&
+                validTargetKinds.has(body.targetKind as SnapTargetBarKind)
+                  ? (body.targetKind as SnapTargetBarKind)
+                  : undefined;
+              const startUsParam =
+                typeof body.startUs === "number" && Number.isFinite(body.startUs)
+                  ? Math.round(body.startUs)
+                  : undefined;
+              const endUsParam =
+                typeof body.endUs === "number" && Number.isFinite(body.endUs)
+                  ? Math.round(body.endUs)
+                  : undefined;
+
+              const sorted: LandmarkSnapOptionView[] = curateSemanticSnapOptions(
+                rawLandmarks,
+                originUs,
+                {
+                  targetKind,
+                  startUs: startUsParam,
+                  endUs: endUsParam,
+                  minSpacingUs: 15_000,
+                  generation: gen,
+                },
+              );
 
               if (!signal.aborted && !response.destroyed) {
                 sendJson(response, {
@@ -4391,7 +4778,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
 
         if (
           action === "sounds" &&
-          (parts[3] === "guess" || parts[3] === "refit") &&
+          (parts[3] === "guess" || parts[3] === "refit" || parts[3] === "reconstruct") &&
           parts.length === 4 &&
           method === "POST"
         ) {
@@ -4418,7 +4805,9 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
             const resPayload =
               subAction === "guess"
                 ? await handleSoundGuessRequest(host, body, signal, effectiveGuard)
-                : await handleSoundRefitRequest(host, body, signal, effectiveGuard);
+                : subAction === "refit"
+                  ? await handleSoundRefitRequest(host, body, signal, effectiveGuard)
+                  : await handleSoundReconstructRequest(host, body, signal, effectiveGuard);
             if (!signal.aborted && !response.destroyed) {
               sendJson(response, resPayload);
             }

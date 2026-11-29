@@ -29,7 +29,14 @@ export function getClientWorkspaceDir(): string | null {
 }
 
 export type AuditionFilter = "mix" | "percussive" | "harmonic" | "low" | "mid" | "high";
-export type SoundAuditionMode = "solo" | "residual" | "mix";
+export type SoundAuditionMode = "span" | "solo" | "synth" | "mix" | "residual";
+export type SnapTargetBarKind =
+  | "beat"
+  | "boundary"
+  | "sound_start"
+  | "sound_end"
+  | "candidate_start"
+  | "candidate_end";
 export type SoundVersionKind =
   | "single"
   | "compound"
@@ -164,6 +171,7 @@ export interface TempoSoundView {
   voiceGroupId?: string;
   intents?: Partial<Record<SoundFacet, ConstraintIntent>>;
   auditionCandidateId?: string;
+  hasSynthPattern?: boolean;
   canSplitSublayers: boolean;
   revision: number;
 }
@@ -237,6 +245,7 @@ export interface TempoSoundVoiceItemView {
   endKind: SoundEndKind;
   anchors: TempoSoundAnchorView[];
   characteristics?: SoundCharacteristics;
+  hasSynthPattern?: boolean;
   canSplitSublayers: boolean;
   status: OfferLiveStatus;
   actionable: boolean;
@@ -250,6 +259,7 @@ export interface TempoSoundVersionView {
   kind: SoundVersionKind;
   confidence: number;
   auditionCandidateId: string;
+  hasSynthPattern?: boolean;
   startUs: number;
   endUs: number;
   startSec: number;
@@ -371,6 +381,19 @@ export interface TempoSoundRefitResponse extends TempoSongSessionPayload {
     auditionCandidateId: string;
     startUs: number;
     endUs: number;
+  };
+}
+
+export interface TempoSoundReconstructResponse extends TempoSongSessionPayload {
+  reconstruct?: {
+    targetKind: "sound" | "candidate";
+    soundId?: string;
+    groupId?: string;
+    offerId?: string;
+    auditionCandidateId: string;
+    startUs: number;
+    endUs: number;
+    hasSynthPattern: boolean;
   };
 }
 
@@ -777,7 +800,14 @@ export function applySongAction(
 
 export function suggestSongSnaps(
   songId: string,
-  params: { timeSec: number; windowSec?: number; immediate?: boolean },
+  params: {
+    timeSec: number;
+    windowSec?: number;
+    immediate?: boolean;
+    targetKind?: SnapTargetBarKind;
+    startUs?: number;
+    endUs?: number;
+  },
   signal?: AbortSignal,
   workspaceDir?: string | null,
 ): Promise<TempoSuggestSnapsResponse> {
@@ -787,6 +817,9 @@ export function suggestSongSnaps(
       timeSec: params.timeSec,
       windowSec: params.windowSec ?? 0.12,
       immediate: params.immediate ?? true,
+      ...(params.targetKind ? { targetKind: params.targetKind } : {}),
+      ...(params.startUs !== undefined ? { startUs: params.startUs } : {}),
+      ...(params.endUs !== undefined ? { endUs: params.endUs } : {}),
     },
     includeWorkspaceHeader: true,
     ...(workspaceDir !== undefined ? { workspaceDir } : {}),
@@ -862,6 +895,30 @@ export function refitSongSoundSpan(
     ...(workspaceDir !== undefined ? { workspaceDir } : {}),
     ...(signal ? { signal } : {}),
   });
+}
+
+export function reconstructSongSoundPattern(
+  songId: string,
+  params: {
+    soundId?: string;
+    groupId?: string;
+    offerId?: string;
+    startUs?: number;
+    endUs?: number;
+  },
+  signal?: AbortSignal,
+  workspaceDir?: string | null,
+): Promise<TempoSoundReconstructResponse> {
+  return tempoJson<TempoSoundReconstructResponse>(
+    `/songs/${encodeURIComponent(songId)}/sounds/reconstruct`,
+    {
+      method: "POST",
+      body: { ...params },
+      includeWorkspaceHeader: true,
+      ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+      ...(signal ? { signal } : {}),
+    },
+  );
 }
 
 export function recomputeSong(

@@ -456,7 +456,7 @@ def fit_batched_tonal_slots_pytorch(
     inter_bg_full_t = _fast_interharmonic_floor_torch(power_full_t)  # [2, F, T]
     excess_2d = torch.clamp((power_full_t - inter_bg_full_t).sum(dim=0), min=0.0).numpy()  # [F, T]
 
-    # Trace backward from anchor_clamped if a sustained tonal layer (e.g., pad/supersaw) started earlier
+    # Trace backward from anchor_clamped if a sustained tonal layer (e.g., pad/chord/supersaw) started earlier
     slot_onsets: list[int] = []
     for f0_cand, _sal, beta_cand in pitch_proposals:
         h_idx_np = np.arange(1, 12, dtype=np.float32)
@@ -466,11 +466,15 @@ def fit_batched_tonal_slots_pytorch(
             slot_onsets.append(anchor_clamped)
             continue
         bins_np = np.clip(np.rint(fh_np / bin_bw).astype(np.int32), 0, n_bins - 1)
-        comb_curve = np.sum(excess_2d[bins_np, :], axis=0)
+        raw_comb = np.sum(excess_2d[bins_np, :], axis=0)
+        if raw_comb.size >= 5:
+            comb_curve = np.convolve(np.pad(raw_comb, (2, 2), mode="edge"), np.ones(5, dtype=np.float32) / 5.0, mode="valid")
+        else:
+            comb_curve = raw_comb
         ref_post = float(np.percentile(comb_curve[anchor_clamped : min(f_hi, anchor_clamped + 30)], 70))
         cur_on = anchor_clamped
         if ref_post > 1e-14:
-            while cur_on > 0 and float(comb_curve[cur_on - 1]) > 0.18 * ref_post:
+            while cur_on > 0 and float(comb_curve[cur_on - 1]) > 0.12 * ref_post:
                 cur_on -= 1
         slot_onsets.append(cur_on)
 
@@ -715,12 +719,13 @@ def detect_percussive_slots(
             kick_v[:, :, p_onset:b_hi],
             power_ms[:, :, p_onset:b_hi] * lp_sub[None, :, None],
         )
-        results.append(("kick_sub", "Kick + Sub Bass", kick_v, None, p_onset))
+        results.append(("kick_sub", "Drum / Kick", kick_v, None, p_onset))
 
     p_atk_slice = perc_ratio_loc[:, p_onset - loc_lo : atk_win_hi - loc_lo]
     hi_perc_pk = float(np.max(np.sum((total_p[:, p_onset:atk_win_hi] * p_atk_slice)[hi_bins], axis=0)))
     mid_perc_pk = float(np.max(np.sum((total_p[:, p_onset:atk_win_hi] * p_atk_slice)[mid_bins], axis=0)))
-    if (hi_perc_pk + mid_perc_pk) > 0.05 * mix_max_t and not results:
+    upper_thr = 0.08 * mix_max_t if results else 0.045 * mix_max_t
+    if (hi_perc_pk + mid_perc_pk) > upper_thr:
         dur_ms = 140.0 if hi_perc_pk > mid_perc_pk else 210.0
         p_hi = min(loc_hi, p_onset + max(4, int(round(dur_ms / frame_ms))))
         perc_v = np.zeros_like(power_ms, dtype=np.float32)
@@ -730,7 +735,7 @@ def detect_percussive_slots(
         perc_v[:, :, p_onset:p_hi] = (
             power_ms[:, :, p_onset:p_hi] * p_dur_slice[None, :, :] * hp[None, :, None] * env_decay
         )
-        lbl = "Crisp Hi-Hat / Cymbal" if hi_perc_pk > 1.3 * mid_perc_pk else "Snare / Percussive Hit"
+        lbl = "Hi-Hat / Cymbal" if hi_perc_pk > 1.3 * mid_perc_pk else "Snare / Clap"
         results.append(("perc", lbl, perc_v, None, p_onset))
 
     return results
@@ -762,11 +767,11 @@ def build_contrastive_span_slot(
         wiener_rem = np.clip((span_p - 0.94 * param_span) / (span_p + 1e-16), 0.0, 1.0)
         work_p = np.clip(power_ms - 0.94 * parametric_sum_ms, 0.0, None)
         work_span = span_p * wiener_rem
-        label = "Formant / FM / Textural Contrastive Layer"
+        label = "Formant / Synth Texture"
     else:
         work_p = power_ms
         work_span = span_p
-        label = "Vocal / Synth / FX Contrastive Span"
+        label = "Vocal / Lead / FX Layer"
 
     bg_slices: list[np.ndarray] = []
     if f_lo >= 2:
@@ -981,3 +986,186 @@ def decompose_sublayers(
             )
         )
     return sub_slots
+
+
+def _fast_max_filter_1d_np(arr: np.ndarray, width: int) -> np.ndarray:
+    n = arr.size
+    w = min(n, max(1, int(width) | 1))
+    if n == 0 or w <= 1:
+        return arr.copy()
+    pad_l = (w - 1) // 2
+    pad_r = w // 2
+    padded = np.pad(arr, (pad_l, pad_r), mode="edge")
+    return np.max(np.lib.stride_tricks.sliding_window_view(padded, w), axis=-1)
+
+
+def synthesize_constructive_pattern_lr(
+    power_span_ms: np.ndarray,
+    mask_span_ms: np.ndarray,
+    freqs_hz: np.ndarray,
+    *,
+    sample_rate_hz: int,
+    span_samples: int,
+    kind: str,
+    label: str,
+    pitch_hz: float | None,
+    target_rms: float,
+) -> np.ndarray:
+    """Phase-2 constructive unoccluded source pattern synthesis at native sample rate.
+
+    Constructs a clean stereo [2, span_samples] float32 waveform from parametric harmonic
+    oscillators (with occlusion-bridged smooth envelopes & stereo width) or percussive
+    pitch-drop + modal resonators + shaped transient bursts, rather than destructive filtering.
+    """
+    n_samples = max(1, int(span_samples))
+    sr = max(8000, int(sample_rate_hz))
+    masked_p = np.maximum(power_span_ms * (mask_span_ms * mask_span_ms), 0.0)
+    n_bins, n_frames = masked_p.shape[1], masked_p.shape[2]
+    if n_frames == 0 or float(np.sum(masked_p)) <= 1e-18:
+        return np.zeros((2, n_samples), dtype=np.float32)
+
+    t_sec = np.arange(n_samples, dtype=np.float64) / float(sr)
+    frame_centers = np.linspace(0.0, max(0.0, (n_samples - 1) / float(sr)), max(1, n_frames), dtype=np.float64)
+    sample_idx_f = np.arange(n_samples, dtype=np.float64) / float(sr)
+
+    e_mid = float(np.sum(masked_p[0]))
+    e_side = float(np.sum(masked_p[1]))
+    side_ratio = float(np.clip(math.sqrt(e_side / max(e_mid + e_side, 1e-16)), 0.0, 0.82))
+
+    lbl_lower = label.lower()
+    is_perc = kind == "percussive" or any(
+        k in lbl_lower for k in ("kick", "drum", "snare", "clap", "hi-hat", "cymbal", "percussive")
+    )
+
+    if is_perc and (pitch_hz is None or pitch_hz < 110.0):
+        total_2d = masked_p[0] + masked_p[1]
+        sub_mask = freqs_hz <= 180.0
+        body_mask = (freqs_hz > 180.0) & (freqs_hz <= 1400.0)
+        air_mask = freqs_hz > 1400.0
+
+        def _interp_env(band_m: np.ndarray, decay_tau: float) -> np.ndarray:
+            if not np.any(band_m):
+                return np.zeros(n_samples, dtype=np.float64)
+            f_env = np.sqrt(np.maximum(np.sum(total_2d[band_m, :], axis=0), 0.0))
+            if f_env.size >= 3:
+                f_env = np.maximum(
+                    f_env,
+                    np.convolve(np.pad(f_env, (1, 1), mode="edge"), np.array([0.25, 0.5, 0.25]), mode="valid"),
+                )
+            raw_e = np.interp(sample_idx_f, frame_centers, f_env)
+            pk = float(np.max(raw_e))
+            if pk <= 1e-9:
+                return np.zeros(n_samples, dtype=np.float64)
+            pk_pos = int(np.argmax(raw_e))
+            t_rel = np.maximum(0.0, t_sec - t_sec[pk_pos])
+            ideal = pk * np.exp(-t_rel / max(0.015, decay_tau))
+            if pk_pos > 0:
+                ideal[:pk_pos] = np.linspace(0.0, pk, pk_pos)
+            return 0.65 * raw_e + 0.35 * ideal
+
+        env_sub = _interp_env(sub_mask, 0.14)
+        env_body = _interp_env(body_mask, 0.075)
+        env_air = _interp_env(air_mask, 0.045)
+
+        f_inst = 52.0 + 95.0 * np.exp(-t_sec / 0.028)
+        phase_sub = 2.0 * np.pi * np.cumsum(f_inst) / float(sr)
+        sig_sub = env_sub * np.sin(phase_sub)
+
+        sig_body = env_body * (
+            0.62 * np.sin(2.0 * np.pi * 192.0 * t_sec)
+            + 0.38 * np.sin(2.0 * np.pi * 318.0 * t_sec + 0.4)
+        )
+
+        rng = np.random.default_rng(abs(hash((label, n_samples))) & 0xFFFFFFFF)
+        n_l = rng.standard_normal(n_samples)
+        n_r = rng.standard_normal(n_samples)
+        hp_l = np.concatenate(([n_l[0]], np.diff(n_l)))
+        hp_r = np.concatenate(([n_r[0]], np.diff(n_r)))
+        mid_sig = sig_sub + sig_body + 0.55 * env_air * hp_l
+        side_sig = side_ratio * (0.35 * sig_body + 0.65 * env_air * hp_r)
+        left = mid_sig + side_sig
+        right = mid_sig - side_sig
+    else:
+        bin_bw = float(freqs_hz[1] - freqs_hz[0]) if len(freqs_hz) > 1 else 23.4
+        total_2d = masked_p[0] + masked_p[1]
+        mean_spec = np.mean(total_2d, axis=1)
+
+        f0 = float(pitch_hz) if (pitch_hz is not None and pitch_hz >= 32.0) else None
+        if f0 is None:
+            valid_bins = np.where((freqs_hz >= 55.0) & (freqs_hz <= 2400.0))[0]
+            if valid_bins.size > 0:
+                pk_b = int(valid_bins[int(np.argmax(mean_spec[valid_bins]))])
+                f0 = max(55.0, float(freqs_hz[pk_b]))
+            else:
+                f0 = 220.0
+
+        frame_rms = np.sqrt(np.maximum(np.sum(total_2d, axis=0), 0.0))
+        if frame_rms.size >= 5:
+            bridge_w = min(frame_rms.size, 7)
+            dilated = _fast_max_filter_1d_np(frame_rms, bridge_w)
+            ker = np.hanning(min(frame_rms.size, 5) + 2)[1:-1]
+            ker = ker / np.sum(ker)
+            bridged_env_f = np.convolve(
+                np.pad(dilated, (len(ker) // 2, len(ker) - 1 - len(ker) // 2), mode="edge"),
+                ker,
+                mode="valid",
+            )
+        else:
+            bridged_env_f = frame_rms
+        env_t = np.interp(sample_idx_f, frame_centers, bridged_env_f)
+
+        max_h = min(24, max(1, int(0.46 * sr / f0)))
+        mid_wave = np.zeros(n_samples, dtype=np.float64)
+        side_wave = np.zeros(n_samples, dtype=np.float64)
+        detune_cents = 7.5 if side_ratio > 0.22 else 2.5
+        detune_ratio = 2.0 ** (detune_cents / 1200.0)
+
+        harm_amps = np.zeros(max_h, dtype=np.float64)
+        for h in range(1, max_h + 1):
+            fh = f0 * h
+            bc = int(round(fh / max(bin_bw, 1e-6)))
+            lo_b = max(0, bc - 2)
+            hi_b = min(n_bins, bc + 3)
+            if hi_b > lo_b:
+                harm_amps[h - 1] = math.sqrt(max(float(np.percentile(total_2d[lo_b:hi_b, :], 75)), 0.0))
+        if float(np.max(harm_amps)) <= 1e-9:
+            harm_amps = 1.0 / (np.arange(1, max_h + 1, dtype=np.float64) ** 0.85)
+        else:
+            natural = float(np.max(harm_amps)) * (0.82 / (np.arange(1, max_h + 1, dtype=np.float64) ** 0.95))
+            harm_amps = 0.78 * harm_amps + 0.22 * natural
+
+        for h in range(1, max_h + 1):
+            amp_h = float(harm_amps[h - 1])
+            if amp_h <= 1e-9:
+                continue
+            fh = f0 * h
+            ph0 = 0.37 * h
+            c_osc = np.sin(2.0 * np.pi * fh * t_sec + ph0)
+            if side_ratio > 0.08:
+                u_up = np.sin(2.0 * np.pi * (fh * detune_ratio) * t_sec + ph0 + 0.6)
+                u_dn = np.sin(2.0 * np.pi * (fh / detune_ratio) * t_sec + ph0 - 0.6)
+                mid_wave += amp_h * (0.68 * c_osc + 0.16 * (u_up + u_dn))
+                side_wave += amp_h * side_ratio * 0.52 * (u_up - u_dn)
+            else:
+                mid_wave += amp_h * c_osc
+
+        left = env_t * (mid_wave + side_wave)
+        right = env_t * (mid_wave - side_wave)
+
+    out = np.stack([left, right], axis=0).astype(np.float32)
+
+    fade = min(n_samples // 3, max(8, int(round(0.0025 * sr))))
+    if fade > 1:
+        ramp = (0.5 - 0.5 * np.cos(np.linspace(0.0, math.pi, fade, dtype=np.float32))).astype(np.float32)
+        out[:, :fade] *= ramp[None, :]
+        out[:, -fade:] *= ramp[::-1][None, :]
+
+    cur_rms = math.sqrt(float(np.mean(out * out)) + 1e-18)
+    if cur_rms > 1e-9 and target_rms > 1e-9:
+        gain = float(target_rms) / cur_rms
+        out *= gain
+        pk = float(np.max(np.abs(out)))
+        if pk > 0.92:
+            out *= 0.92 / pk
+
+    return np.ascontiguousarray(out, dtype=np.float32)

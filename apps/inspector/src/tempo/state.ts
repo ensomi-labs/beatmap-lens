@@ -1,6 +1,8 @@
 import type { SegmentRegime, SnapRole } from "ensomi";
 import type {
   AuditionFilter,
+  LandmarkSnapOption,
+  SnapTargetBarKind,
   SoundAuditionMode,
   SoundVersionKind,
   TempoBeatView,
@@ -48,9 +50,10 @@ export const SOUND_AUDITION_OPTIONS: readonly {
   readonly label: string;
   readonly title: string;
 }[] = [
-  { id: "solo", label: "Solo", title: "Isolated candidate sound layer" },
-  { id: "residual", label: "Residual", title: "Mix minus candidate (verify subtraction)" },
-  { id: "mix", label: "Mix", title: "Original mix slice over candidate span" },
+  { id: "span", label: "Span", title: "Original native-rate audio across [start, end] (0 ms lag)" },
+  { id: "solo", label: "Focus", title: "Isolated source focus across [start, end]" },
+  { id: "synth", label: "Synth", title: "Phase 2: Reconstructed unoccluded source pattern" },
+  { id: "mix", label: "Mix", title: "Original mix with surrounding context" },
 ];
 
 export const OFFER_SCOPE_LABELS: Record<"local" | "cross_region", string> = {
@@ -115,6 +118,137 @@ export function formatSignedMs(ms: number, decimals = 1): string {
   return rounded > 0
     ? `+${rounded.toFixed(decimals)} ms`
     : `−${Math.abs(rounded).toFixed(decimals)} ms`;
+}
+
+/**
+ * Formats an explicit pre-click onset badge (e.g. `started −0.62s`) when a sustained
+ * chord or harmony started meaningfully earlier than `clickUs` (`>= 35 ms`).
+ */
+export function formatStartedBeforeClick(startUs: number, clickUs: number): string | null {
+  const leadUs = clickUs - startUs;
+  if (!Number.isFinite(leadUs) || leadUs < 35_000) return null;
+  const leadSec = leadUs / 1_000_000;
+  return `started −${leadSec.toFixed(2)}s`;
+}
+
+function semanticLabelForBarSnap(
+  role: SnapRole,
+  targetKind: SnapTargetBarKind,
+  deltaUs: number,
+  fallbackLabel: string,
+): string {
+  if (targetKind === "sound_start" || targetKind === "candidate_start") {
+    if (role === "transient_attack") return deltaUs < 0 ? "Prev attack" : "Attack transient";
+    if (role === "p_center") return deltaUs < 0 ? "Prev swell" : "Entry swell";
+    if (role === "harmonic_change") return "Chord entry";
+    return "Attack transient";
+  }
+  if (targetKind === "sound_end" || targetKind === "candidate_end") {
+    if (role === "release") return "Decay end";
+    if (role === "harmonic_change") return "Harmony handoff";
+    if (role === "transient_attack") return "Next transient";
+    return "Tail end";
+  }
+  return fallbackLabel;
+}
+
+/**
+ * Client-side semantic snap curation enforcing at most 2 preceding (`←`) + 2 succeeding (`→`)
+ * snap options (`<= 4` total, minimum `15 ms` spacing) with role-appropriate labels for
+ * `sound_start`, `sound_end`, `candidate_start`, `candidate_end`, and `beat`.
+ */
+export function curateSemanticBarSnaps(
+  candidates: readonly LandmarkSnapOption[],
+  originUs: number,
+  options: {
+    targetKind: SnapTargetBarKind;
+    startUs?: number;
+    endUs?: number;
+    minSpacingUs?: number;
+  },
+): LandmarkSnapOption[] {
+  const minSpacingUs = Math.max(1_000, options.minSpacingUs ?? 15_000);
+  const isStart = options.targetKind === "sound_start" || options.targetKind === "candidate_start";
+  const isEnd = options.targetKind === "sound_end" || options.targetKind === "candidate_end";
+
+  let filtered = candidates.filter((c) => {
+    const atUs = Number.isFinite(c.atUs) ? c.atUs : Math.round(c.targetSec * 1_000_000);
+    if ((isStart || isEnd) && Math.abs(atUs - originUs) < 500) return false;
+    if (isStart) {
+      if (c.role === "release") return false;
+      if (options.endUs !== undefined && atUs > options.endUs - 10_000) return false;
+    } else if (isEnd) {
+      if (options.startUs !== undefined && atUs <= options.startUs + 10_000) return false;
+      if (c.role === "p_center") return false;
+    }
+    return true;
+  });
+
+  if (isEnd && filtered.length === 0) {
+    filtered = candidates.filter((c) => {
+      const atUs = Number.isFinite(c.atUs) ? c.atUs : Math.round(c.targetSec * 1_000_000);
+      return (
+        Math.abs(atUs - originUs) >= 500 &&
+        (options.startUs === undefined || atUs > options.startUs + 10_000)
+      );
+    });
+  }
+
+  const getAtUs = (c: LandmarkSnapOption) =>
+    Number.isFinite(c.atUs) ? c.atUs : Math.round(c.targetSec * 1_000_000);
+
+  const preceding = filtered
+    .filter((c) => getAtUs(c) < originUs)
+    .sort((a, b) => originUs - getAtUs(a) - (originUs - getAtUs(b)) || b.confidence - a.confidence);
+  const succeeding = filtered
+    .filter((c) => getAtUs(c) >= originUs)
+    .sort((a, b) => getAtUs(a) - originUs - (getAtUs(b) - originUs) || b.confidence - a.confidence);
+
+  const chosen: LandmarkSnapOption[] = [];
+  const canTake = (atUs: number) =>
+    chosen.every((existing) => Math.abs(getAtUs(existing) - atUs) >= minSpacingUs);
+
+  let preCount = 0;
+  for (const cand of preceding) {
+    if (preCount >= 2) break;
+    const atUs = getAtUs(cand);
+    if (canTake(atUs)) {
+      chosen.push(cand);
+      preCount += 1;
+    }
+  }
+
+  let postCount = 0;
+  for (const cand of succeeding) {
+    if (postCount >= 2) break;
+    const atUs = getAtUs(cand);
+    if (canTake(atUs)) {
+      chosen.push(cand);
+      postCount += 1;
+    }
+  }
+
+  if (isStart || isEnd) {
+    chosen.sort((a, b) => getAtUs(a) - getAtUs(b));
+  } else {
+    chosen.sort(
+      (a, b) =>
+        Math.abs(getAtUs(a) - originUs) - Math.abs(getAtUs(b) - originUs) ||
+        b.confidence - a.confidence,
+    );
+  }
+
+  return chosen.slice(0, 4).map((c) => {
+    const atUs = getAtUs(c);
+    const deltaUs = atUs - originUs;
+    return {
+      ...c,
+      atUs,
+      targetSec: atUs / 1_000_000,
+      deltaMs: Number((deltaUs / 1000).toFixed(2)),
+      label: semanticLabelForBarSnap(c.role, options.targetKind, deltaUs, c.label),
+    };
+  });
 }
 
 /**

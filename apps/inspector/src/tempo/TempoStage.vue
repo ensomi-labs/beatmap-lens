@@ -133,7 +133,8 @@ const soundsHeight = 24;
 const dragThresholdPx = 4;
 const shiftDragThresholdPx = 6;
 const entityHitPx = 7;
-const barHandleHitPx = 8;
+const barHandleHitPx = 14;
+const magneticSnapPx = 10;
 const minSoundSpanUs = 5_000;
 
 const host = ref<HTMLDivElement>();
@@ -143,10 +144,17 @@ const playheadLine = ref<HTMLDivElement>();
 const size = ref({ width: 0, height: 0, dpr: 1 });
 const spectrogram = shallowRef<Spectrogram>();
 const hoverX = ref<number>();
-const hoveringBarHandle = ref(false);
+const hoveringBarHandle = ref<SoundBarFocus | null>(null);
 const pendingRange = ref<TimeRange>();
 const pendingLocate = ref<number>();
 const draggingSoundBar = ref<{
+  targetKind: "candidate" | "sound";
+  soundId?: string;
+  bar: SoundBarFocus;
+  startUs: number;
+  endUs: number;
+} | null>(null);
+const committedSoundBarHold = ref<{
   targetKind: "candidate" | "sound";
   soundId?: string;
   bar: SoundBarFocus;
@@ -220,17 +228,93 @@ const selectedSoundObj = computed(() => {
   return sel.kind === "sound" ? props.sounds.find((s) => s.id === sel.id) : undefined;
 });
 
+function effectiveSoundBounds(sound: TempoSoundView): { startUs: number; endUs: number } {
+  const drag = draggingSoundBar.value;
+  if (drag?.targetKind === "sound" && drag.soundId === sound.id) {
+    return { startUs: drag.startUs, endUs: drag.endUs };
+  }
+  const hold = committedSoundBarHold.value;
+  if (hold?.targetKind === "sound" && hold.soundId === sound.id) {
+    return { startUs: hold.startUs, endUs: hold.endUs };
+  }
+  return { startUs: sound.startUs, endUs: sound.endUs };
+}
+
+function effectivePreviewBounds(preview: StageSoundPreview): { startUs: number; endUs: number } {
+  const drag = draggingSoundBar.value;
+  if (drag?.targetKind === "candidate") {
+    return { startUs: drag.startUs, endUs: drag.endUs };
+  }
+  const hold = committedSoundBarHold.value;
+  if (hold?.targetKind === "candidate") {
+    return { startUs: hold.startUs, endUs: hold.endUs };
+  }
+  return { startUs: preview.startUs, endUs: preview.endUs };
+}
+
+watch(
+  () => [
+    props.selection,
+    selectedSoundObj.value?.startUs,
+    selectedSoundObj.value?.endUs,
+    props.activeSoundPreview?.groupId,
+    props.activeSoundPreview?.startUs,
+    props.activeSoundPreview?.endUs,
+  ],
+  () => {
+    const hold = committedSoundBarHold.value;
+    if (!hold) return;
+    if (hold.targetKind === "sound") {
+      const snd = selectedSoundObj.value;
+      if (!snd || snd.id !== hold.soundId) {
+        committedSoundBarHold.value = null;
+      } else if (
+        Math.abs(snd.startUs - hold.startUs) <= 500 &&
+        Math.abs(snd.endUs - hold.endUs) <= 500
+      ) {
+        committedSoundBarHold.value = null;
+      }
+    } else {
+      const prev = props.activeSoundPreview;
+      if (!prev) {
+        committedSoundBarHold.value = null;
+      } else if (
+        Math.abs(prev.startUs - hold.startUs) <= 500 &&
+        Math.abs(prev.endUs - hold.endUs) <= 500
+      ) {
+        committedSoundBarHold.value = null;
+      }
+    }
+  },
+);
+
+const focusedSnapOriginMs = computed<number | null>(() => {
+  if (selectedBeat.value) {
+    return selectedBeat.value.timeSec * 1000;
+  }
+  if (props.selection.kind === "sound" && selectedSoundObj.value) {
+    const b = effectiveSoundBounds(selectedSoundObj.value);
+    const bar = props.selection.bar ?? "start";
+    return (bar === "end" ? b.endUs : b.startUs) / 1000;
+  }
+  if (props.activeSoundPreview) {
+    const b = effectivePreviewBounds(props.activeSoundPreview);
+    return (props.activeSoundPreview.activeBar === "end" ? b.endUs : b.startUs) / 1000;
+  }
+  return null;
+});
+
 const inlineSnaps = computed(() => {
-  if (!selectedBeat.value || props.snapCandidates.length === 0) return [];
+  if (focusedSnapOriginMs.value === null || props.snapCandidates.length === 0) return [];
   return props.snapCandidates.slice(0, 4);
 });
 
 const snapStripLeftPx = computed(() => {
-  const beat = selectedBeat.value;
-  if (!beat || size.value.width <= 0) return 8;
-  const beatX = msToX(props.view, beat.timeSec * 1000);
-  const maxLeft = Math.max(8, size.value.width - 340);
-  return Math.round(Math.min(maxLeft, Math.max(8, beatX - 60)));
+  const originMs = focusedSnapOriginMs.value;
+  if (originMs === null || size.value.width <= 0) return 8;
+  const anchorX = msToX(props.view, originMs);
+  const maxLeft = Math.max(8, size.value.width - 360);
+  return Math.round(Math.min(maxLeft, Math.max(8, anchorX - 68)));
 });
 
 const SPEC_WINDOW_MS = 600_000;
@@ -477,6 +561,7 @@ watch(
     props.abComparing,
     props.loopRegion,
     props.looping,
+    committedSoundBarHold.value,
     spectrogram.value,
   ],
   () => scheduleBase(),
@@ -767,12 +852,18 @@ function drawPulseAndSnaps(context: CanvasRenderingContext2D) {
   const lineHeight = pulseTop - lineTop;
   const glyphY = pulseTop + pulseH * 0.52;
 
-  if (props.selection.kind === "beat" && props.snapCandidates.length > 0) {
-    for (const cand of props.snapCandidates.slice(0, 4)) {
+  if (inlineSnaps.value.length > 0) {
+    const snapCol =
+      props.selection.kind === "beat"
+        ? "rgba(101, 167, 250, 0.58)"
+        : props.selection.kind === "sound"
+          ? "rgba(86, 227, 159, 0.62)"
+          : "rgba(245, 185, 66, 0.65)";
+    for (const cand of inlineSnaps.value) {
       const cMs = cand.targetSec * 1000;
       if (cMs < startMs || cMs > endMs) continue;
       const cx = deviceX(cMs);
-      context.fillStyle = "rgba(101, 167, 250, 0.55)";
+      context.fillStyle = snapCol;
       dashedVline(context, cx, lineTop, lineHeight, Math.max(1, Math.round(dpr)), 3 * dpr, 3 * dpr);
     }
   }
@@ -907,13 +998,13 @@ function drawSpanBarHandles(
     activeBar: SoundBarFocus;
     fillColour: string;
     edgeColour: string;
-    anchors?: readonly TempoSoundAnchorView[];
     label?: string;
   },
 ) {
   const L = lanes.value;
   const { dpr, width } = size.value;
   const bodyTop = (L.spectrogram.height > 0 ? L.spectrogram.top : L.waveform.top) * dpr;
+  const soundsTop = L.sounds.top * dpr;
   const bottomY = (L.sounds.top + L.sounds.height) * dpr;
   const spanH = Math.max(1, bottomY - bodyTop);
 
@@ -927,42 +1018,77 @@ function drawSpanBarHandles(
     context.fillRect(clampedL, bodyTop, clampedR - clampedL, spanH);
   }
 
-  // Anchor markers inside [startUs, endUs]
-  if (options.anchors) {
-    for (const a of options.anchors) {
-      const ax = deviceX(a.atUs / 1000);
-      if (ax < -10 || ax > width * dpr + 10) continue;
-      context.fillStyle = "rgba(255, 255, 255, 0.42)";
-      dashedVline(context, ax, bodyTop, spanH - L.sounds.height * dpr, Math.max(1, Math.round(dpr)), 2 * dpr, 4 * dpr);
+  // Note: Internal landmark anchors are intentionally NOT drawn as full-height dashed lines
+  // so the stage remains visually quiet; only <= 4 semantic snap guides appear for the focused bar.
+
+  const drawBracketGrip = (
+    xPos: number,
+    side: SoundBarFocus,
+    focused: boolean,
+  ) => {
+    const dir = side === "start" ? 1 : -1;
+    const strokeCol = focused ? "#ffffff" : options.edgeColour;
+    const lineW = Math.max(1, Math.round(dpr)) * (focused ? 2.5 : 1.75);
+
+    // Dark casing behind bar line for crisp readability over dense spectrograms
+    context.fillStyle = markCasingColour;
+    vline(context, xPos, bodyTop, spanH, lineW + 2 * dpr);
+
+    context.fillStyle = strokeCol;
+    vline(context, xPos, bodyTop, spanH, lineW);
+
+    const capW = 8 * dpr;
+    const capH = 2.2 * dpr;
+    const capLeft = side === "start" ? xPos : xPos - capW;
+    context.fillRect(capLeft, bodyTop, capW, capH);
+    context.fillRect(capLeft, bottomY - capH, capW, capH);
+
+    // Prominent top grip tab `[` / `]`
+    const topTabW = 9 * dpr;
+    const topTabH = 14 * dpr;
+    const topTabLeft = side === "start" ? xPos : xPos - topTabW;
+    context.fillStyle = focused ? strokeCol : "rgba(11, 17, 23, 0.92)";
+    context.fillRect(topTabLeft, bodyTop, topTabW, topTabH);
+    context.strokeStyle = strokeCol;
+    context.lineWidth = 1.2 * dpr;
+    context.strokeRect(topTabLeft, bodyTop, topTabW, topTabH);
+    context.fillStyle = focused ? "#06090e" : strokeCol;
+    const gripX = xPos + dir * 4.2 * dpr;
+    vline(context, gripX, bodyTop + 3.5 * dpr, topTabH - 7 * dpr, Math.max(1, Math.round(dpr)));
+
+    // Prominent Sounds-lane grip tab `[` / `]`
+    if (L.sounds.height > 0) {
+      const laneTabW = 8 * dpr;
+      const laneTabTop = soundsTop + 2 * dpr;
+      const laneTabH = Math.max(6 * dpr, L.sounds.height * dpr - 4 * dpr);
+      const laneTabLeft = side === "start" ? xPos : xPos - laneTabW;
+      context.fillStyle = focused ? strokeCol : "rgba(11, 17, 23, 0.92)";
+      context.fillRect(laneTabLeft, laneTabTop, laneTabW, laneTabH);
+      context.strokeStyle = strokeCol;
+      context.lineWidth = 1.2 * dpr;
+      context.strokeRect(laneTabLeft, laneTabTop, laneTabW, laneTabH);
+      context.fillStyle = focused ? "#06090e" : strokeCol;
+      vline(
+        context,
+        xPos + dir * 3.8 * dpr,
+        laneTabTop + 4 * dpr,
+        Math.max(2 * dpr, laneTabH - 8 * dpr),
+        Math.max(1, Math.round(dpr)),
+      );
     }
-  }
+  };
 
-  // Start Bar Handle `[`
-  const startFocused = options.activeBar === "start";
-  const startW = Math.max(1, Math.round(dpr)) * (startFocused ? 2.5 : 1.5);
-  context.fillStyle = startFocused ? "#ffffff" : options.edgeColour;
-  vline(context, x0, bodyTop, spanH, startW);
-  const capW = 6 * dpr;
-  const capH = 2 * dpr;
-  context.fillRect(x0, bodyTop, capW, capH);
-  context.fillRect(x0, bottomY - capH, capW, capH);
+  drawBracketGrip(x0, "start", options.activeBar === "start");
+  drawBracketGrip(x1, "end", options.activeBar === "end");
 
-  // End Bar Handle `]`
-  const endFocused = options.activeBar === "end";
-  const endW = Math.max(1, Math.round(dpr)) * (endFocused ? 2.5 : 1.5);
-  context.fillStyle = endFocused ? "#ffffff" : options.edgeColour;
-  vline(context, x1, bodyTop, spanH, endW);
-  context.fillRect(x1 - capW, bodyTop, capW, capH);
-  context.fillRect(x1 - capW, bottomY - capH, capW, capH);
-
-  if (options.label && x1 - x0 >= 44 * dpr) {
+  if (options.label && x1 - x0 >= 54 * dpr) {
     context.font = `${9.5 * dpr}px "Azeret Mono Variable", ui-monospace, monospace`;
     context.textBaseline = "top";
     const text = options.label;
-    const tw = Math.min(x1 - x0 - 8 * dpr, context.measureText(text).width + 6 * dpr);
-    const tx = Math.max(4 * dpr, x0 + 4 * dpr);
-    const ty = bodyTop + 4 * dpr;
-    context.fillStyle = "rgba(11, 17, 23, 0.84)";
+    const tw = Math.min(x1 - x0 - 22 * dpr, context.measureText(text).width + 6 * dpr);
+    const tx = Math.max(4 * dpr, x0 + 12 * dpr);
+    const ty = bodyTop + 3 * dpr;
+    context.fillStyle = "rgba(11, 17, 23, 0.86)";
     context.fillRect(tx - 2 * dpr, ty - 1 * dpr, tw, 13 * dpr);
     context.save();
     context.beginPath();
@@ -1004,8 +1130,9 @@ function drawSoundsLaneAndBars(context: CanvasRenderingContext2D) {
 
     // Accepted / user sound span pill on Sounds lane
     if (isAcceptedOrUser) {
-      const sx0 = deviceX(startSecMs);
-      const sx1 = Math.max(sx0 + 3 * dpr, deviceX(endSecMs));
+      const effB = isSelected ? effectiveSoundBounds(sound) : { startUs: sound.startUs, endUs: sound.endUs };
+      const sx0 = deviceX(effB.startUs / 1000);
+      const sx1 = Math.max(sx0 + 3 * dpr, deviceX(effB.endUs / 1000));
       const pillTop = top + 3 * dpr;
       const pillH = height - 6 * dpr;
       context.fillStyle = isSelected
@@ -1076,13 +1203,13 @@ function drawSoundsLaneAndBars(context: CanvasRenderingContext2D) {
   if (selSound && draggingSoundBar.value?.targetKind !== "sound") {
     const activeBar: SoundBarFocus =
       props.selection.kind === "sound" ? (props.selection.bar ?? "start") : "start";
+    const effB = effectiveSoundBounds(selSound);
     drawSpanBarHandles(context, {
-      startUs: selSound.startUs,
-      endUs: selSound.endUs,
+      startUs: effB.startUs,
+      endUs: effB.endUs,
       activeBar,
       fillColour: soundAcceptedFill,
       edgeColour: soundAcceptedEdge,
-      anchors: selSound.anchors,
       label: selSound.label,
     });
   }
@@ -1105,13 +1232,13 @@ function drawSoundsLaneAndBars(context: CanvasRenderingContext2D) {
         context.fillRect(vx0, vy, vx1 - vx0, Math.max(1.5 * dpr, rowH - 1 * dpr));
       }
     }
+    const effP = effectivePreviewBounds(preview);
     drawSpanBarHandles(context, {
-      startUs: preview.startUs,
-      endUs: preview.endUs,
+      startUs: effP.startUs,
+      endUs: effP.endUs,
       activeBar: preview.activeBar,
       fillColour: soundPreviewFill,
       edgeColour: soundPreviewEdge,
-      anchors: preview.anchors,
       label: preview.label,
     });
   }
@@ -1267,19 +1394,12 @@ function hitTestBarHandle(x: number, y: number): HitBarTarget | null {
   };
 
   if (props.activeSoundPreview) {
-    checkSpan(
-      "candidate",
-      props.activeSoundPreview.startUs,
-      props.activeSoundPreview.endUs,
-    );
+    const effP = effectivePreviewBounds(props.activeSoundPreview);
+    checkSpan("candidate", effP.startUs, effP.endUs);
   }
   if (selectedSoundObj.value) {
-    checkSpan(
-      "sound",
-      selectedSoundObj.value.startUs,
-      selectedSoundObj.value.endUs,
-      selectedSoundObj.value.id,
-    );
+    const effS = effectiveSoundBounds(selectedSoundObj.value);
+    checkSpan("sound", effS.startUs, effS.endUs, selectedSoundObj.value.id);
   }
   return best;
 }
@@ -1352,18 +1472,35 @@ function onPointerMove(event: PointerEvent) {
   hoverX.value = x;
   emit("hover-time", xToMs(props.view, x));
   if (!press) {
-    hoveringBarHandle.value = hitTestBarHandle(x, y) !== null;
+    hoveringBarHandle.value = hitTestBarHandle(x, y)?.bar ?? null;
     return;
   }
 
   const dx = x - press.x;
   if (press.barHit) {
-    if (!press.dragging && Math.abs(dx) < 2) return;
+    if (!press.dragging && Math.abs(dx) < 1.5) return;
     press.dragging = true;
     const maxDurUs = Math.round(props.bounds.endMs * 1000);
-    const pointerUs = Math.round(
+    let pointerUs = Math.round(
       Math.min(props.bounds.endMs, Math.max(props.bounds.startMs, xToMs(props.view, x))) * 1000,
     );
+
+    // Live magnetic snap to the <= 4 semantic snap candidates (hold Alt/Option to bypass!)
+    if (!event.altKey && inlineSnaps.value.length > 0) {
+      let bestSnapDistPx = magneticSnapPx;
+      for (const cand of inlineSnaps.value) {
+        const candUs = Number.isFinite(cand.atUs)
+          ? cand.atUs
+          : Math.round(cand.targetSec * 1_000_000);
+        const candX = msToX(props.view, candUs / 1000);
+        const distPx = Math.abs(x - candX);
+        if (distPx <= bestSnapDistPx) {
+          bestSnapDistPx = distPx;
+          pointerUs = candUs;
+        }
+      }
+    }
+
     let nextStartUs = press.barHit.startUs;
     let nextEndUs = press.barHit.endUs;
     if (press.barHit.bar === "start") {
@@ -1432,8 +1569,10 @@ function onPointerUp(event: PointerEvent) {
 
   if (current.barHit) {
     const activeDrag = draggingSoundBar.value;
-    draggingSoundBar.value = null;
     if (current.dragging && activeDrag) {
+      // Hold optimistic dragged bounds locally until parent prop reflects commit — zero snap-back flicker!
+      committedSoundBarHold.value = { ...activeDrag };
+      draggingSoundBar.value = null;
       if (activeDrag.targetKind === "candidate") {
         emit("refit-candidate-span", activeDrag.startUs, activeDrag.endUs, activeDrag.bar);
       } else if (activeDrag.soundId) {
@@ -1445,6 +1584,8 @@ function onPointerUp(event: PointerEvent) {
           activeDrag.bar,
         );
       }
+    } else {
+      draggingSoundBar.value = null;
     }
     return;
   }
@@ -1578,7 +1719,7 @@ function onPointerCancel() {
 
 function onPointerLeave() {
   hoverX.value = undefined;
-  hoveringBarHandle.value = false;
+  hoveringBarHandle.value = null;
   emit("hover-time", undefined);
 }
 
@@ -1633,7 +1774,7 @@ defineExpose({ cancelDrag });
       ref="overlay"
       class="tempo-stage-canvas tempo-stage-overlay"
       :class="{
-        'is-bar-resize': hoveringBarHandle || draggingSoundBar !== null,
+        'is-bar-resize': hoveringBarHandle !== null || draggingSoundBar !== null,
       }"
       role="img"
       aria-label="Waveform, spectrogram, pulse beats, unbeat cues, and sounds; click Sounds lane to guess a sound layer, drag start or end bars to refit, Shift+drag selects a range, Option+click locates playhead"
@@ -1653,7 +1794,7 @@ defineExpose({ cancelDrag });
       class="tempo-snap-strip"
       :style="{ left: `${snapStripLeftPx}px` }"
       role="toolbar"
-      aria-label="Snap beat to nearby sound"
+      aria-label="Snap active bar to nearby landmark"
     >
       <button
         v-for="(cand, idx) in inlineSnaps"
@@ -1666,6 +1807,7 @@ defineExpose({ cancelDrag });
         @click.stop="emit('apply-snap', cand)"
       >
         <kbd>{{ idx + 1 }}</kbd>
+        <span class="tempo-snap-dir" aria-hidden="true">{{ cand.deltaMs < 0 ? "←" : "→" }}</span>
         <span class="tempo-snap-label">{{ cand.label }}</span>
         <span class="tempo-snap-role">{{ SNAP_ROLE_LABELS[cand.role] }}</span>
         <span class="tempo-snap-delta">{{ formatSignedMs(cand.deltaMs, 1) }}</span>
@@ -1764,6 +1906,11 @@ defineExpose({ cancelDrag });
   background: var(--field);
   font-family: var(--font-data);
   font-size: var(--text-2xs);
+}
+
+.tempo-snap-dir {
+  color: var(--ink-muted);
+  font-family: var(--font-data);
 }
 
 .tempo-snap-label {

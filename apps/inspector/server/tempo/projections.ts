@@ -28,7 +28,7 @@ export const SNAP_ROLES: readonly SnapRole[] = [
   "release",
 ];
 
-export const SOUND_AUDITION_MODES = ["solo", "residual", "mix"] as const;
+export const SOUND_AUDITION_MODES = ["span", "solo", "synth", "mix", "residual"] as const;
 export type SoundAuditionMode = (typeof SOUND_AUDITION_MODES)[number];
 
 export const SOUND_VERSION_KINDS = [
@@ -137,6 +137,7 @@ export interface TempoSoundView {
   voiceGroupId?: string;
   intents?: Partial<Record<SoundFacet, ConstraintIntent>>;
   auditionCandidateId?: string;
+  hasSynthPattern?: boolean;
   canSplitSublayers: boolean;
   revision: number;
 }
@@ -210,6 +211,7 @@ export interface TempoSoundVoiceItemView {
   endKind: SoundEndKind;
   anchors: TempoSoundAnchorView[];
   characteristics?: SoundCharacteristics;
+  hasSynthPattern?: boolean;
   canSplitSublayers: boolean;
   status: OfferLiveStatus;
   actionable: boolean;
@@ -223,6 +225,7 @@ export interface TempoSoundVersionView {
   kind: SoundVersionKind;
   confidence: number;
   auditionCandidateId: string;
+  hasSynthPattern?: boolean;
   startUs: number;
   endUs: number;
   startSec: number;
@@ -303,6 +306,7 @@ export interface SoundGroupMetadata {
   kind: SoundVersionKind;
   confidence: number;
   auditionCandidateId: string;
+  hasSynthPattern?: boolean;
   startUs: number;
   endUs: number;
   canSplitSublayers: boolean;
@@ -314,6 +318,7 @@ export interface SoundOfferMetadata {
   soundId: SoundId;
   candidateId: string;
   auditionCandidateId: string;
+  hasSynthPattern?: boolean;
   label: string;
   kind: SoundVersionKind;
   startUs: number;
@@ -328,6 +333,7 @@ export interface AcceptedSoundMetadata {
   soundId: SoundId;
   candidateId?: string;
   auditionCandidateId?: string;
+  hasSynthPattern?: boolean;
   label: string;
   kind: SoundVersionKind | "draft" | "manual";
   canSplitSublayers: boolean;
@@ -931,6 +937,7 @@ export function serializeTempoKernelState(options: {
         ...(meta?.auditionCandidateId !== undefined
           ? { auditionCandidateId: meta.auditionCandidateId }
           : {}),
+        ...(meta?.hasSynthPattern !== undefined ? { hasSynthPattern: meta.hasSynthPattern } : {}),
       };
     });
 
@@ -1053,6 +1060,9 @@ export function serializeTempoKernelState(options: {
               ...(oMeta.characteristics !== undefined
                 ? { characteristics: oMeta.characteristics }
                 : {}),
+              ...(oMeta.hasSynthPattern !== undefined
+                ? { hasSynthPattern: oMeta.hasSynthPattern }
+                : {}),
             });
           }
 
@@ -1066,6 +1076,9 @@ export function serializeTempoKernelState(options: {
             kind: gMeta?.kind ?? (grp.kind as SoundVersionKind | undefined) ?? "single",
             confidence: gMeta?.confidence ?? 0.8,
             auditionCandidateId: gMeta?.auditionCandidateId ?? items[0]!.auditionCandidateId,
+            ...(gMeta?.hasSynthPattern !== undefined
+              ? { hasSynthPattern: gMeta.hasSynthPattern }
+              : {}),
             startUs,
             endUs,
             startSec: startUs / 1_000_000,

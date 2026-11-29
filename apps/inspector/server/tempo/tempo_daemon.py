@@ -44,26 +44,35 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 def _load_sound_prototype_engine_cls():
     """Dynamically load ``sound_prototype.SoundPrototypeEngine`` when present, else DSP fallback."""
-    proto_dir = str(
-        Path(
-            os.environ.get("ENSOMI_SOUND_PROTOTYPE_DIR")
-            or Path(__file__).resolve().parent.parent
-        ).resolve()
-    )
-    init_file = Path(proto_dir) / "sound_prototype" / "__init__.py"
-    if init_file.is_file():
-        existing = sys.modules.get("sound_prototype")
-        existing_file = getattr(existing, "__file__", None) if existing is not None else None
-        if existing_file is not None and Path(existing_file).resolve() != init_file.resolve():
-            for mod_name in [k for k in sys.modules if k == "sound_prototype" or k.startswith("sound_prototype.")]:
-                sys.modules.pop(mod_name, None)
-        if sys.path[:1] != [proto_dir]:
-            if proto_dir in sys.path:
-                sys.path.remove(proto_dir)
-            sys.path.insert(0, proto_dir)
-        from sound_prototype import SoundPrototypeEngine  # type: ignore[import-not-found]
+    if os.environ.get("TEMPO_SOUND_ENGINE", "").strip().lower() != "fallback":
+        proto_dir = str(
+            Path(
+                os.environ.get("ENSOMI_SOUND_PROTOTYPE_DIR")
+                or Path(__file__).resolve().parent.parent
+            ).resolve()
+        )
+        init_file = Path(proto_dir) / "sound_prototype" / "__init__.py"
+        if init_file.is_file():
+            existing = sys.modules.get("sound_prototype")
+            existing_file = getattr(existing, "__file__", None) if existing is not None else None
+            if existing_file is not None and Path(existing_file).resolve() != init_file.resolve():
+                for mod_name in [
+                    k for k in sys.modules if k == "sound_prototype" or k.startswith("sound_prototype.")
+                ]:
+                    sys.modules.pop(mod_name, None)
+            if sys.path[:1] != [proto_dir]:
+                if proto_dir in sys.path:
+                    sys.path.remove(proto_dir)
+                sys.path.insert(0, proto_dir)
+            try:
+                from sound_prototype import SoundPrototypeEngine  # type: ignore[import-not-found]
 
-        return SoundPrototypeEngine
+                return SoundPrototypeEngine
+            except ImportError:
+                for mod_name in [
+                    k for k in list(sys.modules) if k == "sound_prototype" or k.startswith("sound_prototype.")
+                ]:
+                    sys.modules.pop(mod_name, None)
 
     self_dir = str(Path(__file__).resolve().parent)
     if self_dir not in sys.path:
@@ -2635,6 +2644,17 @@ class TempoEngine:
         self._beatthis_available = False
         sound_cls = _load_sound_prototype_engine_cls()
         self.sound_engine = _instantiate_sound_engine(sound_cls, track_cache=self.cache)
+        self._fallback_sound_engine = None
+
+    def _get_fallback_sound_engine(self):
+        if self._fallback_sound_engine is None:
+            self_dir = str(Path(__file__).resolve().parent)
+            if self_dir not in sys.path:
+                sys.path.insert(0, self_dir)
+            from sound_fallback import FallbackSoundPrototypeEngine
+
+            self._fallback_sound_engine = FallbackSoundPrototypeEngine(track_cache=self.cache)
+        return self._fallback_sound_engine
 
     def _resolve_beatthis(self):
         if self.backend == "dsp":
@@ -2943,19 +2963,27 @@ class TempoEngine:
     ) -> dict:
         _check_cancel(cancel_event)
         raw_sha = params.get("audioHash") or params.get("audioSha256") or params.get("audio_hash")
-        res = self.sound_engine.guess_sounds(
-            str(params["audioPath"]),
-            click_us=int(params["clickUs"]),
-            window_start_us=int(params["windowStartUs"]) if params.get("windowStartUs") is not None else None,
-            window_end_us=int(params["windowEndUs"]) if params.get("windowEndUs") is not None else None,
-            clamped_start_us=int(params["clampedStartUs"]) if params.get("clampedStartUs") is not None else None,
-            clamped_end_us=int(params["clampedEndUs"]) if params.get("clampedEndUs") is not None else None,
-            accepted_sounds=list(params["acceptedSounds"]) if params.get("acceptedSounds") is not None else None,
-            rejected_candidate_ids=list(params["rejectedCandidateIds"]) if params.get("rejectedCandidateIds") is not None else None,
-            parent_candidate_id=str(params["parentCandidateId"]) if params.get("parentCandidateId") else None,
-            refine_mode=str(params["refineMode"]) if params.get("refineMode") else None,
-            audio_hash=str(raw_sha) if raw_sha else None,
-        )
+        req_refine = str(params["refineMode"]) if params.get("refineMode") else None
+        kwargs = {
+            "click_us": int(params["clickUs"]),
+            "window_start_us": int(params["windowStartUs"]) if params.get("windowStartUs") is not None else None,
+            "window_end_us": int(params["windowEndUs"]) if params.get("windowEndUs") is not None else None,
+            "clamped_start_us": int(params["clampedStartUs"]) if params.get("clampedStartUs") is not None else None,
+            "clamped_end_us": int(params["clampedEndUs"]) if params.get("clampedEndUs") is not None else None,
+            "accepted_sounds": list(params["acceptedSounds"]) if params.get("acceptedSounds") is not None else None,
+            "rejected_candidate_ids": list(params["rejectedCandidateIds"]) if params.get("rejectedCandidateIds") is not None else None,
+            "parent_candidate_id": str(params["parentCandidateId"]) if params.get("parentCandidateId") else None,
+            "refine_mode": req_refine,
+            "audio_hash": str(raw_sha) if raw_sha else None,
+        }
+        try:
+            res = self.sound_engine.guess_sounds(str(params["audioPath"]), **kwargs)
+        except ValueError:
+            if req_refine == "other_source":
+                kwargs["refine_mode"] = "peel_residual"
+                res = self.sound_engine.guess_sounds(str(params["audioPath"]), **kwargs)
+            else:
+                raise
         _check_cancel(cancel_event)
         return res
 
@@ -2978,6 +3006,46 @@ class TempoEngine:
         _check_cancel(cancel_event)
         return res
 
+    def reconstruct_sound_pattern(
+        self,
+        params: dict,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
+        _check_cancel(cancel_event)
+        raw_sha = params.get("audioHash") or params.get("audioSha256") or params.get("audio_hash")
+        audio_path = str(params["audioPath"])
+        cand_id = str(params["candidateId"]) if params.get("candidateId") else None
+        sound_id = str(params["soundId"]) if params.get("soundId") else None
+        start_us = int(params["startUs"]) if params.get("startUs") is not None else None
+        end_us = int(params["endUs"]) if params.get("endUs") is not None else None
+        accepted_sounds = list(params["acceptedSounds"]) if params.get("acceptedSounds") is not None else None
+        audio_hash = str(raw_sha) if raw_sha else None
+
+        reconstruct_fn = getattr(self.sound_engine, "reconstruct_sound_pattern", None)
+        if callable(reconstruct_fn):
+            res = reconstruct_fn(
+                audio_path,
+                candidate_id=cand_id,
+                sound_id=sound_id,
+                start_us=start_us,
+                end_us=end_us,
+                accepted_sounds=accepted_sounds,
+                audio_hash=audio_hash,
+            )
+        else:
+            # Duck-typed compatibility when an external SoundPrototypeEngine has not added reconstruct_sound_pattern yet
+            res = self._get_fallback_sound_engine().reconstruct_sound_pattern(
+                audio_path,
+                candidate_id=cand_id,
+                sound_id=sound_id,
+                start_us=start_us,
+                end_us=end_us,
+                accepted_sounds=accepted_sounds,
+                audio_hash=audio_hash,
+            )
+        _check_cancel(cancel_event)
+        return res
+
     def render_sound_audition(
         self,
         params: dict,
@@ -2985,14 +3053,33 @@ class TempoEngine:
     ) -> dict:
         _check_cancel(cancel_event)
         raw_sha = params.get("audioHash") or params.get("audioSha256") or params.get("audio_hash")
-        res = self.sound_engine.render_audition_wav(
-            str(params["audioPath"]),
-            candidate_id=str(params["candidateId"]),
-            mode=str(params.get("mode") or "solo"),
-            pad_before_us=int(params.get("padBeforeUs", 150_000)),
-            pad_after_us=int(params.get("padAfterUs", 250_000)),
-            audio_hash=str(raw_sha) if raw_sha else None,
-        )
+        audio_path = str(params["audioPath"])
+        cand_id = str(params["candidateId"])
+        mode = str(params.get("mode") or "solo")
+        pad_before_us = int(params.get("padBeforeUs", 150_000))
+        pad_after_us = int(params.get("padAfterUs", 250_000))
+        audio_hash = str(raw_sha) if raw_sha else None
+        try:
+            res = self.sound_engine.render_audition_wav(
+                audio_path,
+                candidate_id=cand_id,
+                mode=mode,
+                pad_before_us=pad_before_us,
+                pad_after_us=pad_after_us,
+                audio_hash=audio_hash,
+            )
+        except (ValueError, KeyError):
+            if self._fallback_sound_engine is not None and mode in ("synth", "span"):
+                res = self._fallback_sound_engine.render_audition_wav(
+                    audio_path,
+                    candidate_id=cand_id,
+                    mode=mode,
+                    pad_before_us=pad_before_us,
+                    pad_after_us=pad_after_us,
+                    audio_hash=audio_hash,
+                )
+            else:
+                raise
         _check_cancel(cancel_event)
         out = dict(res)
         raw_bytes = out.pop("wavBytes", None)
@@ -3100,6 +3187,8 @@ class DaemonServer:
             return self.engine.guess_sounds(params, cancel_event=cancel_event)
         if method == "refit_sound_span":
             return self.engine.refit_sound_span(params, cancel_event=cancel_event)
+        if method == "reconstruct_sound_pattern":
+            return self.engine.reconstruct_sound_pattern(params, cancel_event=cancel_event)
         if method == "render_sound_audition":
             return self.engine.render_sound_audition(params, cancel_event=cancel_event)
         raise ValueError(f"Unknown daemon method: {method}")
@@ -3193,7 +3282,7 @@ class DaemonServer:
 
                 if method in ("suggest_snaps", "suggest_landmarks"):
                     pool = self._snap_pool
-                elif method in ("guess_sounds", "refit_sound_span"):
+                elif method in ("guess_sounds", "refit_sound_span", "reconstruct_sound_pattern"):
                     pool = self._sound_pool
                 elif method in ("render_audition", "export_clip", "render_sound_audition"):
                     pool = self._audition_pool

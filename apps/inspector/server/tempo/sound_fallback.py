@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -25,7 +26,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 US_PER_SEC = 1_000_000
 SNAP_ROLES = ("transient_attack", "p_center", "harmonic_change", "release")
-SOUND_AUDITION_MODES = ("solo", "residual", "mix")
+SOUND_AUDITION_MODES = ("span", "solo", "synth", "mix", "residual")
 MAX_FALLBACK_TRACKS = 3
 MAX_CACHED_CANDIDATES = 512
 
@@ -122,18 +123,23 @@ def _decode_pcm(path: Path, channels: int) -> np.ndarray:
     return np.frombuffer(raw, dtype="<f4").reshape(-1, channels).astype(np.float32)
 
 
-def _encode_wav16(samples: np.ndarray, sample_rate: int) -> bytes:
-    arr = np.asarray(samples, dtype=np.float64)
+def _encode_wav_float32(samples: np.ndarray, sample_rate: int) -> bytes:
+    """Encode [N, C] float32 PCM into standard RIFF IEEE FLOAT (wFormatTag=3) WAV bytes."""
+    arr = np.asarray(samples, dtype=np.float32)
     if arr.ndim == 1:
         arr = arr[:, None]
-    pcm16 = (np.clip(arr, -1.0, 1.0) * 32767.0).round().astype("<i2")
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as handle:
-        handle.setnchannels(arr.shape[1])
-        handle.setsampwidth(2)
-        handle.setframerate(int(sample_rate))
-        handle.writeframes(pcm16.tobytes())
-    return buf.getvalue()
+    arr = np.ascontiguousarray(arr, dtype="<f4")
+    n_frames, n_channels = int(arr.shape[0]), max(1, int(arr.shape[1]))
+    sr = max(1, int(sample_rate))
+    bytes_per_sample = 4
+    block_align = n_channels * bytes_per_sample
+    byte_rate = sr * block_align
+    data_bytes = arr.tobytes()
+    data_size = len(data_bytes)
+    fmt_chunk = struct.pack("<4sIHHIIHH", b"fmt ", 16, 3, n_channels, sr, byte_rate, block_align, 32)
+    data_header = struct.pack("<4sI", b"data", data_size)
+    riff_size = 4 + len(fmt_chunk) + len(data_header) + data_size
+    return struct.pack("<4sI4s", b"RIFF", riff_size, b"WAVE") + fmt_chunk + data_header + data_bytes
 
 
 def _sample_to_us(sample: int, sr: int) -> int:
@@ -215,6 +221,7 @@ class _StoredCandidate:
     can_split_sublayers: bool
     child_candidate_ids: tuple[str, ...] = ()
     excluded_candidate_ids: tuple[str, ...] = ()
+    synth_pcm: np.ndarray | None = None
 
 
 class FallbackSoundPrototypeEngine:
@@ -480,19 +487,19 @@ class FallbackSoundPrototypeEngine:
         peak_f = lo_f + int(np.argmax(env[lo_f:hi_f]))
         peak_val = max(float(env[peak_f]), float(env.max()) * 0.25, 1e-9)
 
-        # Walk backward to onset floor (~14% of peak).
+        # Walk backward to onset floor (~14% of peak), allowing sustained chords up to 1.65s before click_us!
         onset_thr = 0.14 * peak_val
         start_f = peak_f
-        max_back = max(3, int(round((0.12 if is_percussive else 0.35) * sr / hop)))
+        max_back = max(3, int(round((0.12 if is_percussive else 1.65) * sr / hop)))
         while start_f > max(0, peak_f - max_back) and env[start_f - 1] > onset_thr:
-            if env[start_f - 1] > env[start_f] * 1.18 and start_f < peak_f - 2:
+            if is_percussive and env[start_f - 1] > env[start_f] * 1.18 and start_f < peak_f - 2:
                 break
             start_f -= 1
 
         # Walk forward to release/decay (~16% of peak).
         rel_thr = (0.18 if is_percussive else 0.15) * peak_val
         end_f = peak_f + 1
-        max_fwd = max(4, int(round((0.28 if is_percussive else 0.85) * sr / hop)))
+        max_fwd = max(4, int(round((0.28 if is_percussive else 1.85) * sr / hop)))
         reached_drop = False
         while end_f < min(n_frames - 1, peak_f + max_fwd):
             if env[end_f] <= rel_thr:
@@ -636,12 +643,12 @@ class FallbackSoundPrototypeEngine:
         w_start_us = (
             max(0, min(dur_us - 1, int(window_start_us)))
             if window_start_us is not None
-            else max(0, q_click_us - 350_000)
+            else max(0, q_click_us - 1_600_000)
         )
         w_end_us = (
             max(w_start_us + 1, min(dur_us, int(window_end_us)))
             if window_end_us is not None
-            else min(dur_us, max(w_start_us + 50_000, q_click_us + 850_000))
+            else min(dur_us, max(w_start_us + 50_000, q_click_us + 2_200_000))
         )
 
         n_fft = 2048 if sr >= 32000 else 1024
@@ -703,10 +710,13 @@ class FallbackSoundPrototypeEngine:
                     fw = self._build_harmonic_comb_weights(freqs, float(p_hz))
                     peel_suppression[af0:af1] = np.maximum(peel_suppression[af0:af1], 0.78 * fw[None, :])
 
-        work_gain = np.clip(1.0 - peel_suppression, 0.06, 1.0)
+        # Defeasible discovery weighting: never annihilate rejected candidates below 0.35 audibility floor!
+        work_gain = np.clip(1.0 - 0.65 * peel_suppression, 0.35, 1.0)
         work_mag = mag * work_gain
         work_perc = work_mag * np.sqrt(mask_perc)
         work_harm = work_mag * np.sqrt(mask_harm)
+        raw_perc = mag * np.sqrt(mask_perc)
+        raw_harm = mag * np.sqrt(mask_harm)
 
         probe_tag = uuid.uuid4().hex[:8]
         versions: list[dict] = []
@@ -734,7 +744,7 @@ class FallbackSoundPrototypeEngine:
                 dur_us,
                 is_percussive=is_perc,
             )
-            src_mag = work_perc if comp_mode == "percussive" else work_harm if comp_mode == "harmonic" else work_mag
+            src_mag = raw_perc if comp_mode == "percussive" else raw_harm if comp_mode == "harmonic" else mag
             chars = self._compute_characteristics(src_mag, fw, freqs, s0, hop, sr, st_u, en_u)
             stored = _StoredCandidate(
                 candidate_id=cid,
@@ -824,7 +834,7 @@ class FallbackSoundPrototypeEngine:
             voice_items: list[dict] = []
             child_ids: list[str] = []
             for idx, (_hz, v_weights, v_label) in enumerate(voices):
-                v_env = np.sqrt((work_harm**2 @ v_weights) + 1e-18)
+                v_env = np.sqrt(np.sum((work_harm * work_harm) * v_weights[None, :], axis=1) + 1e-18)
                 v_item, _ = _make_item(
                     f"sub_{idx + 1}",
                     v_label,
@@ -907,28 +917,34 @@ class FallbackSoundPrototypeEngine:
         voices = _pick_distinct_voices(None, max_voices=3)
         dom_hz, dom_weights, dom_voice_label = voices[0]
         dom_note = _note_label_for_hz(dom_hz)
-        harm_label = f"Harmonic note ({dom_note})" if dom_note else dom_voice_label
+        harm_label = (
+            f"Bass Note ({dom_note})"
+            if dom_hz < 140.0 and dom_note
+            else f"Sustained Harmony ({dom_note})"
+            if dom_note
+            else dom_voice_label
+        )
 
         # Low vs high percussive characterization
         low_perc_w = self._build_band_weights(freqs, 25.0, 280.0)
         high_perc_w = self._build_band_weights(freqs, 280.0, min(12000.0, sr * 0.48))
         low_p_e = float(np.sum((work_perc[f_lo:f_hi] * low_perc_w[None, :]) ** 2)) if f_hi > f_lo else 0.0
         hi_p_e = float(np.sum((work_perc[f_lo:f_hi] * high_perc_w[None, :]) ** 2)) if f_hi > f_lo else 0.0
-        perc_label = "Low drum impact" if low_p_e > hi_p_e * 1.15 else "Percussive transient"
+        perc_label = "Drum / Kick" if low_p_e > hi_p_e * 1.15 else "Snare / Percussive Hit"
 
         perc_item, _ = _make_item(
             "perc",
-            perc_label if refine_mode != "peel_residual" else f"Peeled {perc_label.lower()}",
+            perc_label,
             "percussive",
             None,
             perc_env,
             is_perc=True,
             can_split=True,
         )
-        dom_harm_env = np.sqrt((work_harm**2 @ dom_weights) + 1e-18)
+        dom_harm_env = np.sqrt(np.sum((work_harm * work_harm) * dom_weights[None, :], axis=1) + 1e-18)
         harm_item, _ = _make_item(
             "harm",
-            harm_label if refine_mode != "peel_residual" else f"Peeled {harm_label.lower()}",
+            harm_label,
             "harmonic",
             dom_weights,
             dom_harm_env,
@@ -955,11 +971,37 @@ class FallbackSoundPrototypeEngine:
                 }
             )
 
-        # Version 3: Multi-voice chord_split OfferGroup
+        # Secondary harmonic voice (e.g., upper lead / inner voice) so Other Source cycles cleanly
+        if len(voices) >= 2:
+            sec_hz, sec_weights, sec_lbl = voices[1]
+            sec_env = np.sqrt(np.sum((work_harm * work_harm) * sec_weights[None, :], axis=1) + 1e-18)
+            sec_item, _ = _make_item(
+                "harm_secondary",
+                sec_lbl,
+                "harmonic",
+                sec_weights,
+                sec_env,
+                is_perc=False,
+                can_split=False,
+            )
+            versions.append(
+                {
+                    "versionId": f"ver_{probe_tag}_s3",
+                    "label": sec_item["label"],
+                    "kind": "single",
+                    "confidence": 0.81,
+                    "auditionCandidateId": sec_item["candidateId"],
+                    "startUs": sec_item["startUs"],
+                    "endUs": sec_item["endUs"],
+                    "items": [sec_item],
+                }
+            )
+
+        # Multi-voice chord_split OfferGroup
         chord_items: list[dict] = []
         chord_cids: list[str] = []
         for idx, (_hz, vw, v_lbl) in enumerate(voices):
-            venv = np.sqrt((work_harm**2 @ vw) + 1e-18)
+            venv = np.sqrt(np.sum((work_harm * work_harm) * vw[None, :], axis=1) + 1e-18)
             ci, _ = _make_item(
                 f"chord_{idx + 1}",
                 v_lbl,
@@ -981,7 +1023,7 @@ class FallbackSoundPrototypeEngine:
                 candidate_id=chord_union_cid,
                 audio_path=track.path,
                 audio_hash=track.audio_hash,
-                label="Chord voice layers",
+                label="Chord Voices",
                 kind="chord_split",
                 component_mode="harmonic",
                 freq_weights=chord_union_w,
@@ -999,9 +1041,9 @@ class FallbackSoundPrototypeEngine:
         versions.append(
             {
                 "versionId": f"ver_{probe_tag}_chord",
-                "label": f"Chord split ({len(chord_items)} voices)",
+                "label": f"Chord Voices ({len(chord_items)} parts)",
                 "kind": "chord_split",
-                "confidence": 0.80,
+                "confidence": 0.79,
                 "auditionCandidateId": chord_union_cid,
                 "startUs": c_st,
                 "endUs": c_en,
@@ -1009,11 +1051,11 @@ class FallbackSoundPrototypeEngine:
             }
         )
 
-        # Version 4: Compound full event (attack + sustained body)
+        # Cohesive sustained chord / full stack
         tot_env = np.sqrt((work_mag**2).sum(axis=1) + 1e-18)
         comp_item, _ = _make_item(
             "compound",
-            "Full attack and body",
+            "Sustained Chord + Attack",
             "compound",
             None,
             tot_env,
@@ -1023,7 +1065,7 @@ class FallbackSoundPrototypeEngine:
         versions.append(
             {
                 "versionId": f"ver_{probe_tag}_compound",
-                "label": "Full attack and body",
+                "label": comp_item["label"],
                 "kind": "compound",
                 "confidence": 0.76,
                 "auditionCandidateId": comp_item["candidateId"],
@@ -1033,58 +1075,27 @@ class FallbackSoundPrototypeEngine:
             }
         )
 
-        # Version 5: Contrastive non-harmonic / air texture OR Residual complement
-        air_w = self._build_band_weights(freqs, min(1800.0, sr * 0.2), min(14000.0, sr * 0.48))
-        air_env = np.sqrt((work_perc**2 @ air_w) + 1e-18)
-        contr_item, _ = _make_item(
-            "contrastive",
-            "Upper non-harmonic texture",
-            "contrastive",
-            air_w,
-            air_env,
-            is_perc=True,
-            can_split=False,
-        )
-        versions.append(
-            {
-                "versionId": f"ver_{probe_tag}_contrastive",
-                "label": contr_item["label"],
-                "kind": "contrastive_span",
-                "confidence": 0.68,
-                "auditionCandidateId": contr_item["candidateId"],
-                "startUs": contr_item["startUs"],
-                "endUs": contr_item["endUs"],
-                "items": [contr_item],
-            }
-        )
+        # Defeasible re-ranking against rejected_ids so "Other Source / Not This" surfaces alternatives cleanly!
+        if rejected_ids:
+            rej_objs = [r for r in (self._get_candidate(rid) for rid in rejected_ids) if r is not None]
+            for ver in versions:
+                vc = self._get_candidate(str(ver["auditionCandidateId"]))
+                if vc is None:
+                    continue
+                pen = 1.0
+                for idx_r, rc in enumerate(rej_objs):
+                    same_lbl = vc.label == rc.label
+                    same_mode = vc.component_mode == rc.component_mode and (vc.freq_weights is None or rc.freq_weights is None)
+                    fw_sim = 0.0
+                    if vc.freq_weights is not None and rc.freq_weights is not None and vc.freq_weights.size == rc.freq_weights.size:
+                        denom_fw = float(np.linalg.norm(vc.freq_weights) * np.linalg.norm(rc.freq_weights)) + 1e-9
+                        fw_sim = float(np.dot(vc.freq_weights, rc.freq_weights)) / denom_fw
+                    if same_lbl or same_mode or fw_sim > 0.65:
+                        pen *= 0.42 if idx_r == len(rej_objs) - 1 else 0.62
+                ver["confidence"] = round(max(0.14, float(ver["confidence"]) * pen), 3)
 
-        # Residual complement (quieter buried background after subtracting dominant foreground)
-        res_weights = np.clip(1.0 - 0.85 * dom_weights, 0.08, 1.0)
-        res_env = np.sqrt(((work_mag * res_weights[None, :]) ** 2).sum(axis=1) + 1e-18)
-        res_item, _ = _make_item(
-            "residual_bg",
-            "Background residual layer",
-            "residual",
-            res_weights,
-            res_env,
-            is_perc=False,
-            can_split=True,
-        )
-        versions.append(
-            {
-                "versionId": f"ver_{probe_tag}_residual",
-                "label": res_item["label"],
-                "kind": "residual_complement",
-                "confidence": 0.82 if refine_mode == "peel_residual" else 0.62,
-                "auditionCandidateId": res_item["candidateId"],
-                "startUs": res_item["startUs"],
-                "endUs": res_item["endUs"],
-                "items": [res_item],
-            }
-        )
-
-        if refine_mode == "peel_residual":
-            versions.sort(key=lambda v: -float(v["confidence"]))
+        versions.sort(key=lambda v: -float(v["confidence"]))
+        versions = versions[:5]
 
         return {
             "query": {
@@ -1263,7 +1274,7 @@ class FallbackSoundPrototypeEngine:
             if cand.freq_weights is not None and cand.freq_weights.size == spec.shape[1]:
                 tf_mask = tf_mask * cand.freq_weights[None, :]
             if np.any(excl_w > 0):
-                tf_mask = tf_mask * np.clip(1.0 - excl_w[None, :], 0.05, 1.0)
+                tf_mask = tf_mask * np.clip(1.0 - 0.55 * excl_w[None, :], 0.38, 1.0)
 
             pieces = np.fft.irfft(spec * tf_mask, n=n_fft, axis=1) * window
             sig = np.zeros(padded.size, dtype=np.float64)
@@ -1280,14 +1291,137 @@ class FallbackSoundPrototypeEngine:
         span_len = g1 - g0
         if span_len > 0:
             env = np.ones(span_len, dtype=np.float64)
-            fade = min(span_len // 2, max(1, int(round(0.003 * sr))))
+            fade = min(span_len // 2, max(1, int(round(0.0025 * sr))))
             if fade > 1:
                 ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(fade) / float(fade)))
                 env[:fade] = ramp
                 env[-fade:] = ramp[::-1]
             gate[g0:g1] = env
 
-        return solo * gate[:, None]
+        gated = solo * gate[:, None]
+        if span_len > 0:
+            mix_rms = math.sqrt(float(np.mean(sub_pcm[g0:g1] ** 2)) + 1e-18)
+            solo_rms = math.sqrt(float(np.mean(gated[g0:g1] ** 2)) + 1e-18)
+            if mix_rms > 1e-4 and 1e-7 < solo_rms < 0.18 * mix_rms:
+                boost = min(4.0, (0.18 * mix_rms) / solo_rms)
+                pk_after = float(np.max(np.abs(gated))) * boost
+                if pk_after > 0.94:
+                    boost *= 0.94 / pk_after
+                gated *= boost
+        return gated
+
+    def _synthesize_constructive_pattern(
+        self,
+        track: _FallbackTrack,
+        cand: _StoredCandidate,
+    ) -> np.ndarray:
+        """Phase-2 constructive unoccluded source pattern synthesis [L_span, C] at native sample rate."""
+        sr = track.sample_rate
+        n_total = int(track.pcm.shape[0])
+        s0 = _us_to_sample(cand.start_us, sr, n_total)
+        s1 = max(s0 + 1, _us_to_sample(cand.end_us, sr, n_total))
+        span_len = max(1, s1 - s0)
+        if cand.synth_pcm is not None and cand.synth_pcm.shape == (span_len, track.channels):
+            return cand.synth_pcm
+
+        mix_span = track.pcm[s0:s1].astype(np.float64)
+        mix_rms = math.sqrt(float(np.mean(mix_span**2)) + 1e-18)
+        loud_db = (cand.characteristics or {}).get("loudnessDb")
+        cand_rms = (10.0 ** (float(loud_db) / 20.0)) if isinstance(loud_db, (int, float)) else (0.32 * mix_rms)
+        target_rms = min(0.45, max(cand_rms, 0.24 * mix_rms, 0.045 if mix_rms > 1e-4 else 0.0))
+
+        t_sec = np.arange(span_len, dtype=np.float64) / float(sr)
+        pitch_hz = (cand.characteristics or {}).get("pitchHz")
+        if cand.component_mode == "percussive" and not isinstance(pitch_hz, (int, float)):
+            f_inst = 54.0 + 92.0 * np.exp(-t_sec / 0.028)
+            phase = 2.0 * np.pi * np.cumsum(f_inst) / float(sr)
+            body = np.exp(-t_sec / 0.11) * np.sin(phase) + 0.45 * np.exp(-t_sec / 0.06) * np.sin(2.0 * np.pi * 195.0 * t_sec)
+            rng = np.random.default_rng(abs(hash((cand.label, span_len))) & 0xFFFFFFFF)
+            air = np.exp(-t_sec / 0.038) * np.concatenate(([0.0], np.diff(rng.standard_normal(span_len))))
+            mono_wave = body + 0.35 * air
+        else:
+            f0 = float(pitch_hz) if isinstance(pitch_hz, (int, float)) and pitch_hz >= 32.0 else 220.0
+            max_h = min(20, max(1, int(0.46 * sr / f0)))
+            mono_wave = np.zeros(span_len, dtype=np.float64)
+            for h in range(1, max_h + 1):
+                mono_wave += (0.85 / (h**0.9)) * np.sin(2.0 * np.pi * (f0 * h) * t_sec + 0.31 * h)
+            # Smooth occlusion-bridged envelope from local RMS
+            win_s = max(16, int(round(0.025 * sr)))
+            if span_len >= win_s:
+                ker = np.ones(win_s, dtype=np.float64) / float(win_s)
+                rms_curve = np.sqrt(np.convolve(np.pad(mix_span.mean(axis=1) ** 2, (win_s // 2, win_s - 1 - win_s // 2), mode="edge"), ker, mode="valid"))
+                pk_r = max(float(np.max(rms_curve)), 1e-9)
+                mono_wave *= np.maximum(rms_curve / pk_r, 0.35)
+
+        fade = min(span_len // 3, max(4, int(round(0.0025 * sr))))
+        if fade > 1:
+            ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(fade) / float(fade)))
+            mono_wave[:fade] *= ramp
+            mono_wave[-fade:] *= ramp[::-1]
+
+        out = np.repeat(mono_wave[:, None], track.channels, axis=1)
+        cur_rms = math.sqrt(float(np.mean(out**2)) + 1e-18)
+        if cur_rms > 1e-9 and target_rms > 1e-9:
+            out *= target_rms / cur_rms
+            pk = float(np.max(np.abs(out)))
+            if pk > 0.92:
+                out *= 0.92 / pk
+
+        cand.synth_pcm = out.astype(np.float32)
+        return cand.synth_pcm
+
+    def reconstruct_sound_pattern(
+        self,
+        audio_path: str,
+        *,
+        candidate_id: str | None = None,
+        sound_id: str | None = None,
+        start_us: int | None = None,
+        end_us: int | None = None,
+        accepted_sounds: list[dict] | None = None,
+        audio_hash: str | None = None,
+    ) -> dict:
+        started = time.perf_counter()
+        track = self._get_track(audio_path, audio_hash=audio_hash)
+        cand = self._get_candidate(candidate_id) if candidate_id else None
+        if cand is None or (
+            start_us is not None
+            and end_us is not None
+            and (abs(cand.start_us - int(start_us)) > 1_000 or abs(cand.end_us - int(end_us)) > 1_000)
+        ):
+            s_u = int(start_us) if start_us is not None else (cand.start_us if cand is not None else 0)
+            e_u = int(end_us) if end_us is not None else (cand.end_us if cand is not None else min(track.duration_us, s_u + 250_000))
+            refit = self.refit_sound_span(
+                audio_path,
+                sound_id=str(sound_id or candidate_id or "synth"),
+                start_us=s_u,
+                end_us=e_u,
+                source_candidate_id=candidate_id,
+                accepted_sounds=accepted_sounds,
+                audio_hash=audio_hash,
+            )
+            cand = self._get_candidate(str(refit["candidateId"]))
+            assert cand is not None
+
+        synth = self._synthesize_constructive_pattern(track, cand)
+        synth_rms = math.sqrt(float(np.mean(synth.astype(np.float64) ** 2)) + 1e-18)
+        synth_db = round(float(np.clip(20.0 * math.log10(max(synth_rms, 1e-6)), -72.0, 6.0)), 2)
+        chars = dict(cand.characteristics or {})
+        chars["loudnessDb"] = synth_db
+
+        return {
+            "soundId": str(sound_id) if sound_id else None,
+            "candidateId": cand.candidate_id,
+            "auditionCandidateId": cand.candidate_id,
+            "label": cand.label,
+            "startUs": cand.start_us,
+            "endUs": cand.end_us,
+            "endKind": cand.end_kind,
+            "anchors": cand.anchors,
+            "characteristics": chars,
+            "hasSynthPattern": True,
+            "elapsedMs": round((time.perf_counter() - started) * 1000.0, 3),
+        }
 
     def render_audition_wav(
         self,
@@ -1327,6 +1461,25 @@ class FallbackSoundPrototypeEngine:
         mix_slice = track.pcm[s0:s1].astype(np.float64)
         if mode == "mix":
             out = mix_slice
+        elif mode == "span":
+            out = np.zeros_like(mix_slice, dtype=np.float64)
+            rel0 = max(0, min(mix_slice.shape[0], sound_s0 - s0))
+            rel1 = max(rel0, min(mix_slice.shape[0], sound_s1 - s0))
+            if rel1 > rel0:
+                seg = mix_slice[rel0:rel1].copy()
+                fade = min((rel1 - rel0) // 3, max(4, int(round(0.002 * sr))))
+                if fade > 1:
+                    ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(fade) / float(fade)))
+                    seg[:fade] *= ramp[:, None]
+                    seg[-fade:] *= ramp[::-1][:, None]
+                out[rel0:rel1] = seg
+        elif mode == "synth":
+            synth_span = self._synthesize_constructive_pattern(track, cand).astype(np.float64)
+            out = np.zeros_like(mix_slice, dtype=np.float64)
+            ov0 = max(s0, sound_s0)
+            ov1 = min(s1, sound_s0 + synth_span.shape[0])
+            if ov1 > ov0:
+                out[ov0 - s0 : ov1 - s0] = synth_span[ov0 - sound_s0 : ov1 - sound_s0]
         else:
             solo_slice = self._synthesize_candidate_solo_slice(
                 mix_slice,
@@ -1337,7 +1490,7 @@ class FallbackSoundPrototypeEngine:
             )
             out = solo_slice if mode == "solo" else (mix_slice - solo_slice)
 
-        wav_bytes = _encode_wav16(out, sr)
+        wav_bytes = _encode_wav_float32(out, sr)
         return {
             "wavBytes": wav_bytes,
             "mode": mode,

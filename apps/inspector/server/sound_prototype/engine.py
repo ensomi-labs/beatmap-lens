@@ -19,6 +19,7 @@ from .decomposition import (
     detect_multif0_klapuri,
     detect_percussive_slots,
     fit_batched_tonal_slots_pytorch,
+    synthesize_constructive_pattern_lr,
 )
 from .landmarks import detect_landmarks_on_pcm
 from .stft import (
@@ -176,7 +177,7 @@ class SoundPrototypeEngine:
                     acc_mask[:, :, s_fr:e_fr] = np.maximum(acc_mask[:, :, s_fr:e_fr], est_m)
             avail *= np.clip(1.0 - acc_mask, 0.0, 1.0)
 
-        # Project out rejected_candidate_ids cleanly without frequency-bin dilation so adjacent inner voices survive
+        # Soft defeasible discovery weighting for rejected_candidate_ids (never spectral annihilation!)
         if rejected_candidate_ids:
             rej_sum = np.zeros_like(avail)
             for r_id in rejected_candidate_ids:
@@ -184,8 +185,8 @@ class SoundPrototypeEngine:
                 if rec is not None:
                     rej_sum += project_candidate_mask_to_grid(rec, base_frame, num_frames)
             rej_clamped = np.clip(rej_sum, 0.0, 1.0)
-            eff_rej = np.where(rej_clamped > 0.65, np.maximum(rej_clamped, 0.985), rej_clamped)
-            avail *= np.clip(1.0 - eff_rej, 0.0, 1.0)
+            eff_rej = np.clip(0.72 * rej_clamped, 0.0, 0.72)
+            avail *= np.clip(1.0 - eff_rej, 0.28, 1.0)
 
         # Apply temporal span clamping when clamped_start_us / clamped_end_us are provided
         if clamped_start_us is not None or clamped_end_us is not None:
@@ -337,16 +338,16 @@ class SoundPrototypeEngine:
         audio_hash: str | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
-        if refine_mode not in (None, "peel_residual", "split_sublayers", "refit_span"):
+        if refine_mode not in (None, "other_source", "peel_residual", "split_sublayers", "refit_span"):
             raise ValueError(f"Unsupported refine_mode: {refine_mode!r}")
 
         track = self._get_track(audio_path, audio_hash=audio_hash)
         dur_us = max(1, track.duration_us)
         c_us = clamp_int(int(click_us), 0, dur_us)
 
-        # Resolve query window [win_start_us, win_end_us]
-        default_lo = max(0, c_us - 500_000)
-        default_hi = min(dur_us, c_us + 4_000_000)
+        # Resolve query window [win_start_us, win_end_us] wide enough for sustained harmonies starting < click_us
+        default_lo = max(0, c_us - 1_800_000)
+        default_hi = min(dur_us, c_us + 2_800_000)
         if parent_candidate_id is not None:
             p_rec = self._audition.get(parent_candidate_id)
             if p_rec is None:
@@ -399,9 +400,9 @@ class SoundPrototypeEngine:
             clamped_end_us=None,
         )
 
-        # If refine_mode == "peel_residual" was invoked WITHOUT explicit rejected_candidate_ids or accepted_sounds,
-        # automatically peel the dominant foreground layer so peel_residual always exposes deeper inner layers!
-        if refine_mode == "peel_residual" and not rejected_candidate_ids and not accepted_sounds:
+        # If refine_mode in ("peel_residual", "other_source") was invoked WITHOUT explicit rejected_candidate_ids or accepted_sounds,
+        # softly attenuate the dominant foreground layer during discovery so inner layers surface!
+        if refine_mode in ("peel_residual", "other_source") and not rejected_candidate_ids and not accepted_sounds:
             click_fr_tmp = clamp_int(
                 us_to_sample(c_us, track.sample_rate_hz) // HOP_LONG - base_frame, 0, num_frames - 1
             )
@@ -424,9 +425,9 @@ class SoundPrototypeEngine:
                 auto_peel_v += fg_perc[0][2]
             if float(np.sum(auto_peel_v)) > 1e-12:
                 auto_m = auto_peel_v / (auto_peel_v + 0.02 * power_raw_ms + 1e-14)
-                avail_unclamped *= np.clip(1.0 - auto_m, 0.0, 1.0)
+                avail_unclamped *= np.clip(1.0 - 0.72 * auto_m, 0.28, 1.0)
 
-        avail_weight = self._build_avail_weight(
+        temporal_gate_weight = self._build_avail_weight(
             track,
             base_frame,
             num_frames,
@@ -438,7 +439,21 @@ class SoundPrototypeEngine:
             clamped_start_us=eff_c_lo,
             clamped_end_us=eff_c_hi,
         )
-        avail_weight = avail_unclamped * avail_weight
+        avail_weight = avail_unclamped * temporal_gate_weight
+        # Extraction weight excludes rejected_candidate_ids so candidate masks never collapse into silence!
+        extract_unclamped = self._build_avail_weight(
+            track,
+            base_frame,
+            num_frames,
+            power_raw_ms,
+            freqs_hz,
+            accepted_sounds=accepted_sounds,
+            rejected_candidate_ids=None,
+            parent_candidate_id=parent_candidate_id,
+            clamped_start_us=None,
+            clamped_end_us=None,
+        )
+        extract_weight = np.maximum(extract_unclamped, 0.35 * temporal_gate_weight) * temporal_gate_weight
 
         spec_active_unclamped = spec_raw_ms * torch.from_numpy(avail_unclamped)
         spec_active_ms = spec_raw_ms * torch.from_numpy(avail_weight)
@@ -458,9 +473,9 @@ class SoundPrototypeEngine:
         pcm_active_ms = pcm_active_ms_t.numpy()
         pcm_active_lr = ms_to_lr_torch(pcm_active_ms_t).numpy()
 
-        lm_sensitivity = 1.35 if (rejected_candidate_ids or refine_mode == "peel_residual") else 1.0
-        lm_range_lo = eff_c_lo if eff_c_lo is not None else max(w_lo, c_us - 350_000)
-        lm_range_hi = eff_c_hi if eff_c_hi is not None else min(w_hi, c_us + 1_650_000)
+        lm_sensitivity = 1.35 if (rejected_candidate_ids or refine_mode in ("peel_residual", "other_source")) else 1.0
+        lm_range_lo = eff_c_lo if eff_c_lo is not None else max(w_lo, c_us - 1_800_000)
+        lm_range_hi = eff_c_hi if eff_c_hi is not None else min(w_hi, c_us + 2_000_000)
         lm_samp_lo = clamp_int(
             us_to_sample(max(0, lm_range_lo - 50_000), track.sample_rate_hz) - stft_grid.pcm_start_sample,
             0,
@@ -628,34 +643,46 @@ class SoundPrototypeEngine:
             v_k = tonal_v_list[idx]
             e_side = float(np.sum(v_k[1]))
             e_tot = float(np.sum(v_k)) + 1e-16
-            timbre = (
-                "Wide Supersaw / Synth"
-                if (e_side / e_tot) > 0.35
-                else ("Sub / Bass Tone" if f0 < 130.0 else "Harmonic Synth / Tone")
-            )
+            if f0 < 135.0:
+                timbre = "Bass Note"
+            elif (e_side / e_tot) > 0.32:
+                timbre = "Sustained Pad / Synth"
+            elif 185.0 <= f0 <= 980.0 and tonal_onsets[idx] + 3 < anchor_frame:
+                timbre = "Sustained Harmony"
+            elif 210.0 <= f0 <= 1150.0:
+                timbre = "Vocal / Lead Phrase"
+            else:
+                timbre = "Harmonic Synth / Keys"
             lbl = f"{timbre} ({note}, {f0:.0f} Hz)"
             structured_entries.append(("tonal", lbl, v_k, f0, tonal_onsets[idx]))
 
         for _subtype, p_lbl, p_v, p_f0, p_on in perc_raw_list:
             structured_entries.append(("percussive", p_lbl, p_v, p_f0, p_on))
 
-        parametric_sum = np.zeros_like(power_active_ms, dtype=np.float32)
-        for _fam, _lbl, v_arr, _f0, _on in structured_entries:
+        # Re-scale parametric variance back onto un-annihilated power_raw_ms so Wiener masks preserve full source fidelity!
+        inv_disc = 1.0 / np.maximum(avail_weight * avail_weight, 0.08)
+        raw_structured_entries: list[tuple[str, str, np.ndarray, float | None, int]] = [
+            (fam, lbl, np.minimum(v_arr * inv_disc, power_raw_ms), f0, on_fr)
+            for fam, lbl, v_arr, f0, on_fr in structured_entries
+        ]
+
+        parametric_sum = np.zeros_like(power_raw_ms, dtype=np.float32)
+        for _fam, _lbl, v_arr, _f0, _on in raw_structured_entries:
             parametric_sum += v_arr
 
         # Estimate background floor outside structured parametric templates so Wiener masks are clean & sharp
-        residual_floor = np.maximum(power_active_ms - parametric_sum, 0.0)
+        residual_floor = np.maximum(power_raw_ms * (extract_weight * extract_weight) - parametric_sum, 0.0)
         denom_struct = parametric_sum + residual_floor + 1e-15
 
-        total_mix_t = np.sum(power_active_ms, axis=(0, 1))
-        active_span_e = float(np.sum(power_active_ms[:, :, anchor_frame:end_frame_bound])) + 1e-16
+        total_mix_t = np.sum(power_raw_ms, axis=(0, 1))
+        active_span_e = float(np.sum(power_raw_ms[:, :, anchor_frame:end_frame_bound])) + 1e-16
 
         tonal_slots: list[ProposedSlot] = []
         perc_slots: list[ProposedSlot] = []
 
-        for idx, (fam, lbl, v_arr, f0, on_fr) in enumerate(structured_entries):
+        for idx, (fam, lbl, v_arr, f0, on_fr) in enumerate(raw_structured_entries):
             wiener_k = v_arr / denom_struct
-            m_k = np.clip(avail_weight * wiener_k, 0.0, 1.0).astype(np.float32)
+            m_k = np.clip(extract_weight * wiener_k, 0.0, 1.0).astype(np.float32)
             masked_p = power_raw_ms * (m_k * m_k)
             slot_e_t = np.sum(masked_p, axis=(0, 1))
             share = float(np.sum(masked_p[:, :, on_fr:end_frame_bound])) / active_span_e
@@ -727,7 +754,7 @@ class SoundPrototypeEngine:
             use_post_bg=(eff_c_lo is not None and eff_c_hi is not None),
         )
         m_contrast_raw = v_contrast / (power_active_unclamped + 1e-15)
-        m_contrast = np.clip(avail_weight * m_contrast_raw, 0.0, 1.0).astype(np.float32)
+        m_contrast = np.clip(extract_weight * np.maximum(m_contrast_raw, 0.25 * (v_contrast > 0).astype(np.float32)), 0.0, 1.0).astype(np.float32)
         c_slot_e = np.sum(power_raw_ms * (m_contrast * m_contrast), axis=(0, 1))
         cs_us, ce_us, cek, cancs = _estimate_span_and_anchors(
             c_slot_e,
@@ -781,11 +808,8 @@ class SoundPrototypeEngine:
         contrast_rec = self._register_slot(track.audio_hash, base_frame, contrastive_slot)
 
         versions: list[dict[str, Any]] = []
-        primary_structured_masks: list[np.ndarray] = [r.mask_ms for r in tonal_recs] + [r.mask_ms for r in perc_recs]
 
-        # 1. Foreground Compound / Cohesive Stack when multiple foreground-tier structured layers coexist
-        # Only group layers within 9 dB of the loudest structured layer so quiet (-18 dB) buried inner voices
-        # are never swallowed into the foreground compound mask!
+        # 1. Cohesive Sustained Chord or Foreground Stack when multiple foreground-tier structured layers coexist
         all_struct_pairs = list(zip(perc_slots, perc_recs)) + list(zip(tonal_slots, tonal_recs))
         if len(all_struct_pairs) >= 2:
             max_loud = max(
@@ -813,7 +837,7 @@ class SoundPrototypeEngine:
                 notes_str = " + ".join(
                     hz_to_note_name(s.pitch_hz) for s in fg_slots[:3] if s.pitch_hz is not None
                 )
-                comp_lbl = f"Harmonic Chord Stack ({notes_str})" if notes_str else "Stacked Synth Layer"
+                comp_lbl = f"Sustained Chord ({notes_str})" if notes_str else "Cohesive Synth Layer"
 
             comp_rec = self._register_combined_record(
                 track.audio_hash,
@@ -830,7 +854,7 @@ class SoundPrototypeEngine:
                     "versionId": self._audition.next_id("ver"),
                     "label": comp_lbl,
                     "kind": "compound",
-                    "confidence": round(min(0.99, max_conf + 0.03), 4),
+                    "confidence": round(min(0.99, max_conf + 0.02), 4),
                     "auditionCandidateId": comp_rec.candidate_id,
                     "startUs": comp_rec.start_us,
                     "endUs": comp_rec.end_us,
@@ -838,10 +862,10 @@ class SoundPrototypeEngine:
                 }
             )
 
-        # 2. Dominant Individual Single Hypothesis (best single tonal or percussive layer)
+        # 2. Individual Cohesive Source Hypotheses (drums, bass notes, sustained pads, vocal/lead phrases)
         single_pairs = list(zip(tonal_slots, tonal_recs)) + list(zip(perc_slots, perc_recs))
         single_pairs.sort(key=lambda pair: float(pair[0].confidence), reverse=True)
-        for s_slot, s_rec in single_pairs[:2]:
+        for s_slot, s_rec in single_pairs[:3]:
             versions.append(
                 {
                     "versionId": self._audition.next_id("ver"),
@@ -883,99 +907,51 @@ class SoundPrototypeEngine:
                 }
             )
 
-        # 4. Contrastive Onset-to-Span Non-Parametric Subspace Version ("contrastive_span")
-        versions.append(
-            {
-                "versionId": self._audition.next_id("ver"),
-                "label": contrast_rec.label,
-                "kind": "contrastive_span",
-                "confidence": round(float(contrastive_slot.confidence), 4),
-                "auditionCandidateId": contrast_rec.candidate_id,
-                "startUs": contrast_rec.start_us,
-                "endUs": contrast_rec.end_us,
-                "items": [self._record_to_item_dict(contrast_rec)],
-            }
-        )
-
-        # 5. Explicit Unexplained Residual Complement ("residual_complement"):
-        # M_rem = clamp(1 - sum_{k in primary} M_k, 0, 1) * avail_weight whenever > -35 dB relative to local mix!
-        if primary_structured_masks:
-            sum_primary = np.zeros_like(avail_weight, dtype=np.float32)
-            for m_p in primary_structured_masks:
-                sum_primary += m_p
-        else:
-            sum_primary = contrast_rec.mask_ms.copy()
-
-        span_gate = np.zeros(num_frames, dtype=np.float32)
-        span_gate[anchor_frame:end_frame_bound] = 1.0
-        m_rem = np.clip(1.0 - sum_primary, 0.0, 1.0) * avail_weight * span_gate[None, None, :]
-
-        rem_energy = float(np.sum((power_raw_ms * (m_rem * m_rem))[:, :, anchor_frame:end_frame_bound]))
-        local_mix_energy = float(np.sum(power_active_ms[:, :, anchor_frame:end_frame_bound])) + 1e-18
-        rem_rel_db = 10.0 * math.log10((rem_energy + 1e-18) / local_mix_energy)
-
-        if rem_rel_db > -35.0:
-            rem_slot_e = np.sum(power_raw_ms * (m_rem * m_rem), axis=(0, 1))
-            rs_us, re_us, rek, rancs = _estimate_span_and_anchors(
-                rem_slot_e,
-                total_mix_t,
-                anchor_frame=anchor_frame,
-                click_frame=click_frame_rel,
-                base_frame=base_frame,
-                sample_rate_hz=track.sample_rate_hz,
-                duration_us=dur_us,
-                win_start_us=w_lo,
-                win_end_us=w_hi,
-                clamped_start_us=eff_c_lo,
-                clamped_end_us=eff_c_hi,
-                local_landmarks=local_landmarks,
-                has_pitch=False,
-            )
-            if refine_mode == "refit_span" and eff_c_lo is not None and eff_c_hi is not None:
-                rek = "observed"
-            rs_fr = clamp_int(us_to_sample(rs_us, track.sample_rate_hz) // HOP_LONG - base_frame, 0, num_frames - 1)
-            re_fr = clamp_int(
-                (us_to_sample(re_us, track.sample_rate_hz) + HOP_LONG - 1) // HOP_LONG - base_frame + 1,
-                rs_fr + 1,
-                num_frames,
-            )
-            rem_ch = compute_characteristics(power_raw_ms * (m_rem * m_rem), freqs_hz, rs_fr, re_fr, None)
-            rem_slot = ProposedSlot(
-                slot_key="residual_complement",
-                family="residual_complement",
-                label="Unexplained Residual Texture Layer",
-                mask_ms=m_rem,
-                raw_power_ms=power_raw_ms * m_rem,
-                start_us=rs_us,
-                end_us=re_us,
-                end_kind=rek,
-                anchors=rancs,
-                pitch_hz=None,
-                brightness=rem_ch["brightness"],
-                loudness_db=rem_ch["loudnessDb"],
-                confidence=round(float(min(0.85, max(0.15, (rem_rel_db + 35.0) / 42.0))), 4),
-                can_split_sublayers=True,
-                onset_frame=anchor_frame,
-            )
-            rem_rec = self._register_slot(track.audio_hash, base_frame, rem_slot)
+        # 4. Contrastive Vocal / Formant / FX Layer (never residual garbage!)
+        if c_share >= 0.012 or len(versions) < 3:
             versions.append(
                 {
                     "versionId": self._audition.next_id("ver"),
-                    "label": rem_rec.label,
-                    "kind": "residual_complement",
-                    "confidence": round(float(rem_slot.confidence), 4),
-                    "auditionCandidateId": rem_rec.candidate_id,
-                    "startUs": rem_rec.start_us,
-                    "endUs": rem_rec.end_us,
-                    "items": [self._record_to_item_dict(rem_rec)],
+                    "label": contrast_rec.label,
+                    "kind": "contrastive_span",
+                    "confidence": round(float(contrastive_slot.confidence), 4),
+                    "auditionCandidateId": contrast_rec.candidate_id,
+                    "startUs": contrast_rec.start_us,
+                    "endUs": contrast_rec.end_us,
+                    "items": [self._record_to_item_dict(contrast_rec)],
                 }
             )
 
-        # Sort primary hypotheses by confidence while keeping residual_complement accessible at end
-        non_rem = [v for v in versions if v["kind"] != "residual_complement"]
-        rem_only = [v for v in versions if v["kind"] == "residual_complement"]
-        non_rem.sort(key=lambda v: float(v["confidence"]), reverse=True)
-        ordered_versions = non_rem + rem_only
+        # Defeasible re-ranking for "Other Source / Not This": penalize hypotheses overlapping rejected_candidate_ids
+        # without destroying their masks or loudness!
+        if rejected_candidate_ids:
+            rej_recs = [
+                r for r in (self._audition.get(str(rid)) for rid in rejected_candidate_ids) if r is not None
+            ]
+            if rej_recs:
+                rej_grids = [project_candidate_mask_to_grid(r, base_frame, num_frames) for r in rej_recs]
+                rej_norms = [float(np.linalg.norm(rg)) + 1e-9 for rg in rej_grids]
+                for ver in versions:
+                    v_rec = self._audition.get(str(ver["auditionCandidateId"]))
+                    if v_rec is None:
+                        continue
+                    vg = project_candidate_mask_to_grid(v_rec, base_frame, num_frames)
+                    vn = float(np.linalg.norm(vg)) + 1e-9
+                    penalty = 1.0
+                    for idx_r, (rg, rn, rr) in enumerate(zip(rej_grids, rej_norms, rej_recs)):
+                        cos_sim = float(np.sum(vg * rg)) / (vn * rn)
+                        same_pitch = (
+                            v_rec.pitch_hz is not None
+                            and rr.pitch_hz is not None
+                            and abs(1200.0 * math.log2(max(v_rec.pitch_hz, 1.0) / max(rr.pitch_hz, 1.0))) < 75.0
+                        )
+                        if cos_sim > 0.42 or same_pitch or v_rec.label == rr.label:
+                            recency_w = 0.38 if idx_r == len(rej_recs) - 1 else 0.56
+                            penalty *= recency_w
+                    ver["confidence"] = round(max(0.12, float(ver["confidence"]) * penalty), 4)
+
+        versions.sort(key=lambda v: float(v["confidence"]), reverse=True)
+        ordered_versions = versions[:5]
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return {
@@ -1154,6 +1130,136 @@ class SoundPrototypeEngine:
             "elapsedMs": elapsed_ms,
         }
 
+    def _build_or_get_synth_pcm(self, track: TrackEntry, cand: CandidateRecord) -> np.ndarray:
+        """Build or retrieve cached Phase-2 constructive unoccluded stereo PCM [2, L_span] for cand."""
+        sr = track.sample_rate_hz
+        s_samp = clamp_int(us_to_sample(cand.start_us, sr), 0, max(0, track.sample_count - 1))
+        e_samp = clamp_int(
+            max(s_samp + 1, us_to_sample(cand.end_us, sr)),
+            s_samp + 1,
+            track.sample_count,
+        )
+        span_len = max(1, e_samp - s_samp)
+        if cand.synth_pcm is not None and cand.synth_pcm.shape == (2, span_len):
+            return cand.synth_pcm
+
+        mix_span = track.pcm[:, s_samp:e_samp]
+        mix_rms = math.sqrt(float(np.mean(mix_span * mix_span)) + 1e-18)
+        loud_db = cand.characteristics.get("loudnessDb")
+        cand_rms = (10.0 ** (float(loud_db) / 20.0)) if loud_db is not None else (0.35 * mix_rms)
+        audibility_floor_rms = max(0.24 * mix_rms, 0.045 if mix_rms > 1e-4 else 0.0)
+        target_rms = min(0.45, max(cand_rms, audibility_floor_rms))
+
+        if cand.sub_candidate_ids:
+            sub_waves: list[np.ndarray] = []
+            for sub_id in cand.sub_candidate_ids:
+                sub_rec = self._audition.get(sub_id)
+                if sub_rec is None:
+                    continue
+                sub_pcm = self._build_or_get_synth_pcm(track, sub_rec)
+                sub_s0 = clamp_int(us_to_sample(sub_rec.start_us, sr), 0, max(0, track.sample_count - 1))
+                sub_s1 = sub_s0 + sub_pcm.shape[1]
+                ov0 = max(s_samp, sub_s0)
+                ov1 = min(e_samp, sub_s1)
+                if ov1 > ov0:
+                    canvas = np.zeros((2, span_len), dtype=np.float32)
+                    canvas[:, ov0 - s_samp : ov1 - s_samp] = sub_pcm[:, ov0 - sub_s0 : ov1 - sub_s0]
+                    sub_waves.append(canvas)
+            if sub_waves:
+                summed = np.sum(np.stack(sub_waves, axis=0), axis=0)
+                cur_r = math.sqrt(float(np.mean(summed * summed)) + 1e-18)
+                if cur_r > 1e-9 and target_rms > 1e-9:
+                    summed *= float(target_rms) / cur_r
+                    pk = float(np.max(np.abs(summed)))
+                    if pk > 0.92:
+                        summed *= 0.92 / pk
+                cand.synth_pcm = np.ascontiguousarray(summed, dtype=np.float32)
+                return cand.synth_pcm
+
+        stft_grid = compute_aligned_long_stft(track, max(0, s_samp - HOP_LONG), min(track.sample_count, e_samp + HOP_LONG))
+        power_ms = (stft_grid.spec_ms.real.square() + stft_grid.spec_ms.imag.square()).numpy()
+        mask_grid = project_candidate_mask_to_grid(cand, stft_grid.base_frame, stft_grid.num_frames)
+        freqs_hz = np.linspace(0.0, sr * 0.5, N_FFT_LONG // 2 + 1, dtype=np.float32)
+
+        synth = synthesize_constructive_pattern_lr(
+            power_ms,
+            mask_grid,
+            freqs_hz,
+            sample_rate_hz=sr,
+            span_samples=span_len,
+            kind=cand.kind,
+            label=cand.label,
+            pitch_hz=cand.pitch_hz,
+            target_rms=target_rms,
+        )
+        cand.synth_pcm = synth
+        return synth
+
+    def reconstruct_sound_pattern(
+        self,
+        audio_path: str,
+        *,
+        candidate_id: str | None = None,
+        sound_id: str | None = None,
+        start_us: int | None = None,
+        end_us: int | None = None,
+        accepted_sounds: list[dict[str, Any]] | None = None,
+        audio_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Phase 2: Reconstruct & cache unoccluded constructive pattern for a candidate or accepted Sound."""
+        t0 = time.perf_counter()
+        track = self._get_track(audio_path, audio_hash=audio_hash)
+        cand = self._audition.get(candidate_id) if candidate_id else None
+
+        if cand is None or (
+            start_us is not None
+            and end_us is not None
+            and (abs(cand.start_us - int(start_us)) > 1_000 or abs(cand.end_us - int(end_us)) > 1_000)
+        ):
+            s_u = int(start_us) if start_us is not None else (cand.start_us if cand is not None else 0)
+            e_u = int(end_us) if end_us is not None else (cand.end_us if cand is not None else min(track.duration_us, s_u + 250_000))
+            refit = self.refit_sound_span(
+                audio_path,
+                sound_id=str(sound_id or candidate_id or "synth"),
+                start_us=s_u,
+                end_us=e_u,
+                source_candidate_id=candidate_id,
+                accepted_sounds=accepted_sounds,
+                audio_hash=audio_hash,
+            )
+            cand = self._audition.get(str(refit["candidateId"]))
+            assert cand is not None
+
+        synth_pcm = self._build_or_get_synth_pcm(track, cand)
+        synth_rms = math.sqrt(float(np.mean(synth_pcm * synth_pcm)) + 1e-18)
+        synth_db = round(max(-72.0, min(6.0, 20.0 * math.log10(max(synth_rms, 1e-6)))), 2)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        return {
+            "soundId": str(sound_id) if sound_id else None,
+            "candidateId": str(cand.candidate_id),
+            "auditionCandidateId": str(cand.candidate_id),
+            "label": str(cand.label),
+            "startUs": int(cand.start_us),
+            "endUs": int(cand.end_us),
+            "endKind": str(cand.end_kind),
+            "anchors": [
+                {"role": str(a["role"]), "atUs": int(a["atUs"]), "confidence": float(a["confidence"])}
+                for a in cand.anchors
+            ],
+            "characteristics": {
+                "pitchHz": safe_float(cand.characteristics.get("pitchHz"), digits=2)
+                if cand.characteristics.get("pitchHz") is not None
+                else None,
+                "brightness": safe_float(cand.characteristics.get("brightness"), digits=4)
+                if cand.characteristics.get("brightness") is not None
+                else None,
+                "loudnessDb": synth_db,
+            },
+            "hasSynthPattern": True,
+            "elapsedMs": elapsed_ms,
+        }
+
     def render_audition_wav(
         self,
         audio_path: str,
@@ -1164,8 +1270,10 @@ class SoundPrototypeEngine:
         pad_after_us: int = 250_000,
         audio_hash: str | None = None,
     ) -> dict[str, Any]:
-        if mode not in ("solo", "residual", "mix"):
-            raise ValueError(f"Unsupported audition mode: {mode!r}; expected 'solo', 'residual', or 'mix'")
+        if mode not in ("span", "solo", "synth", "mix", "residual"):
+            raise ValueError(
+                f"Unsupported audition mode: {mode!r}; expected 'span', 'solo', 'synth', 'mix', or 'residual'"
+            )
 
         cand = self._audition.get(candidate_id)
         if cand is None:
@@ -1191,8 +1299,31 @@ class SoundPrototypeEngine:
         )
 
         mix_slice = np.ascontiguousarray(track.pcm[:, render_start_sample:render_end_sample], dtype=np.float32)
+        target_len = mix_slice.shape[1]
+        rel_s0 = clamp_int(sound_start_sample - render_start_sample, 0, target_len)
+        rel_s1 = clamp_int(sound_end_sample - render_start_sample, rel_s0, target_len)
+
         if mode == "mix":
             out_pcm = mix_slice
+        elif mode == "span":
+            out_pcm = np.zeros_like(mix_slice, dtype=np.float32)
+            if rel_s1 > rel_s0:
+                seg = mix_slice[:, rel_s0:rel_s1].copy()
+                fade = min((rel_s1 - rel_s0) // 3, max(8, int(round(0.002 * sr))))
+                if fade > 1:
+                    ramp = (0.5 - 0.5 * np.cos(np.linspace(0.0, math.pi, fade, dtype=np.float32))).astype(np.float32)
+                    seg[:, :fade] *= ramp[None, :]
+                    seg[:, -fade:] *= ramp[::-1][None, :]
+                out_pcm[:, rel_s0:rel_s1] = seg
+        elif mode == "synth":
+            synth_span = self._build_or_get_synth_pcm(track, cand)
+            out_pcm = np.zeros_like(mix_slice, dtype=np.float32)
+            ov0 = max(render_start_sample, sound_start_sample)
+            ov1 = min(render_end_sample, sound_start_sample + synth_span.shape[1])
+            if ov1 > ov0:
+                out_pcm[:, ov0 - render_start_sample : ov1 - render_start_sample] = synth_span[
+                    :, ov0 - sound_start_sample : ov1 - sound_start_sample
+                ]
         else:
             solo_slice = invert_masked_ms_to_lr_slice(
                 track,
@@ -1202,6 +1333,20 @@ class SoundPrototypeEngine:
                 sound_start_sample=sound_start_sample,
                 sound_end_sample=sound_end_sample,
             )
+            # Enforce strict audibility floor on solo focus so human ear check never vanishes into silence!
+            if rel_s1 > rel_s0:
+                mix_sub = mix_slice[:, rel_s0:rel_s1]
+                solo_sub = solo_slice[:, rel_s0:rel_s1]
+                mix_rms = math.sqrt(float(np.mean(mix_sub * mix_sub)) + 1e-18)
+                solo_rms = math.sqrt(float(np.mean(solo_sub * solo_sub)) + 1e-18)
+                min_audible_rms = 0.18 * mix_rms
+                if mix_rms > 1e-4 and 1e-7 < solo_rms < min_audible_rms:
+                    boost = min(4.0, min_audible_rms / solo_rms)
+                    pk_after = float(np.max(np.abs(solo_slice))) * boost
+                    if pk_after > 0.94:
+                        boost *= 0.94 / pk_after
+                    solo_slice = (solo_slice * boost).astype(np.float32)
+
             if mode == "solo":
                 out_pcm = solo_slice
             else:
@@ -1211,6 +1356,8 @@ class SoundPrototypeEngine:
         wav_bytes = encode_wav_float_bytes(out_pcm, sr)
         return {
             "wavBytes": wav_bytes,
+            "mode": mode,
+            "candidateId": str(candidate_id),
             "startUs": int(sample_to_us(render_start_sample, sr)),
             "endUs": int(sample_to_us(render_end_sample, sr)),
             "soundStartUs": int(cand.start_us),

@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import {
   appendFile,
+  chmod,
   mkdir,
   mkdtemp,
   readdir,
@@ -18,6 +19,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createKernelSession, entityId, foldKernelJournal, sampleIndex, us, usToSec } from "ensomi";
 import { afterEach, describe, expect, it } from "vitest";
+import { resolveGitCommonRepoRoot, resolvePythonCommand } from "./daemon-client.ts";
 import {
   assertTempoLocalRequest,
   type CorpusSearchResponse,
@@ -25,6 +27,7 @@ import {
   computeLegacySampledFingerprint,
   createSongKernelSession,
   createTempoMiddleware,
+  curateSemanticSnapOptions,
   deriveLegacySongId,
   deriveSongId,
   inspectJournalContent,
@@ -2363,5 +2366,175 @@ describe("Tempo v2 backend (.ensomi-tempo/, ensomi@v2 KernelSession, SoundProtot
       ),
     ).rejects.toMatchObject({ name: "ConflictError" });
     expect(service.store.getSong("shared-guard-song").ready).toBe(false);
+  });
+
+  it("curates <= 4 semantic bar snaps (>= 15 ms spacing), resolves worktree .venv Python, and supports Two-Phase Sound workflow (other_source + reconstruct + synth WAV)", {
+    timeout: 25_000,
+  }, async () => {
+    // 1. Worktree `.venv` Python resolution (`<gitCommonDirParent>/.venv/bin/python` with `torch`)
+    const fakeRoot = await realpath(await mkdtemp(join(tmpdir(), "lens-worktree-py-")));
+    cleanups.push(() => rm(fakeRoot, { recursive: true, force: true }));
+    const mainRepo = join(fakeRoot, "main-repo");
+    const wtGitDir = join(mainRepo, ".git", "worktrees", "wt-alpha");
+    const wtDir = join(fakeRoot, "worktrees", "wt-alpha");
+    const mainPy = join(mainRepo, ".venv", "bin", "python");
+    await mkdir(wtGitDir, { recursive: true });
+    await mkdir(wtDir, { recursive: true });
+    await mkdir(join(mainRepo, ".venv", "bin"), { recursive: true });
+    await writeFile(join(mainRepo, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+    await writeFile(join(wtGitDir, "commondir"), "../..\n", "utf8");
+    await writeFile(join(wtDir, ".git"), `gitdir: ${wtGitDir}\n`, "utf8");
+    await writeFile(mainPy, "#!/bin/sh\nexit 0\n", "utf8");
+    await chmod(mainPy, 0o755);
+
+    expect(resolveGitCommonRepoRoot(wtDir)).toBe(mainRepo);
+    expect(
+      resolvePythonCommand(
+        { ENSOMI_MODEL_DIR: join(fakeRoot, "missing-model") },
+        { repoRoot: wtDir },
+      ).command,
+    ).toBe(mainPy);
+
+    // 2. Curated semantic snap options (`<= 2` before + `<= 2` after, `>= 15 ms` spacing, start vs end roles)
+    const denseLandmarks = [
+      { role: "transient_attack" as const, atUs: us(1_960_000), confidence: 0.85 },
+      { role: "transient_attack" as const, atUs: us(1_982_000), confidence: 0.91 },
+      { role: "p_center" as const, atUs: us(1_991_000), confidence: 0.89 },
+      { role: "release" as const, atUs: us(1_995_000), confidence: 0.99 },
+      { role: "transient_attack" as const, atUs: us(2_004_000), confidence: 0.95 },
+      { role: "harmonic_change" as const, atUs: us(2_010_000), confidence: 0.93 },
+      { role: "harmonic_change" as const, atUs: us(2_024_000), confidence: 0.88 },
+      { role: "transient_attack" as const, atUs: us(2_048_000), confidence: 0.82 },
+    ];
+    const startCurated = curateSemanticSnapOptions(denseLandmarks, 2_000_000, {
+      targetKind: "sound_start",
+      startUs: 2_000_000,
+      endUs: 2_300_000,
+    });
+    expect(startCurated.length).toBeLessThanOrEqual(4);
+    expect(startCurated.filter((c) => c.deltaMs < 0).length).toBeLessThanOrEqual(2);
+    expect(startCurated.filter((c) => c.deltaMs >= 0).length).toBeLessThanOrEqual(2);
+    expect(startCurated.every((c) => c.role !== "release")).toBe(true);
+    for (let i = 0; i < startCurated.length; i += 1) {
+      for (let j = i + 1; j < startCurated.length; j += 1) {
+        expect(Math.abs(startCurated[i]!.atUs - startCurated[j]!.atUs)).toBeGreaterThanOrEqual(
+          15_000,
+        );
+      }
+    }
+
+    const endLandmarks = [
+      { role: "release" as const, atUs: us(1_995_000), confidence: 0.95 },
+      { role: "p_center" as const, atUs: us(2_285_000), confidence: 0.92 },
+      { role: "release" as const, atUs: us(2_276_000), confidence: 0.9 },
+      { role: "transient_attack" as const, atUs: us(2_312_000), confidence: 0.91 },
+    ];
+    const endCurated = curateSemanticSnapOptions(endLandmarks, 2_300_000, {
+      targetKind: "sound_end",
+      startUs: 2_000_000,
+      endUs: 2_300_000,
+    });
+    expect(endCurated.every((c) => c.atUs > 2_010_000 && c.role !== "p_center")).toBe(true);
+    expect(endCurated.map((c) => c.label)).toEqual(["Decay end", "Next transient"]);
+
+    // 3. End-to-end HTTP endpoints: `/snaps`, explicit `/snap-bar`, `other_source`, `/sounds/reconstruct`, & `mode=synth|span`
+    const { root, origin, apiJson } = await createTestHarness();
+    const wsDir = join(root, "ws-two-phase");
+    await mkdir(wsDir, { recursive: true });
+    await writeFile(
+      join(wsDir, "two-phase.wav"),
+      buildSyntheticWav({
+        durationSec: 5,
+        sampleRate: 44_100,
+        clickTimesSec: [1.0, 2.0, 3.0, 4.0],
+      }),
+    );
+
+    const openedWs = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace/open", {
+      method: "POST",
+      body: JSON.stringify({ dir: wsDir }),
+    });
+    const songId = openedWs.songs[0]!.songId;
+    await apiJson(`/api/tempo/songs/${songId}/open`, { method: "POST", body: "{}" });
+
+    const snapsRes = await apiJson<{ candidates: Array<{ atUs: number; deltaMs: number }> }>(
+      `/api/tempo/songs/${songId}/snaps`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          timeSec: 2.012,
+          targetKind: "sound_start",
+          startUs: 2_012_000,
+          endUs: 2_280_000,
+        }),
+      },
+    );
+    expect(snapsRes.candidates.length).toBeLessThanOrEqual(4);
+
+    const guessRes = await apiJson<{ state: TempoSerializedState }>(
+      `/api/tempo/songs/${songId}/sounds/guess`,
+      {
+        method: "POST",
+        body: JSON.stringify({ clickSec: 2.0 }),
+      },
+    );
+    const prop = guessRes.state.soundProposal!;
+    expect(prop.versions.every((v) => v.kind !== "residual_complement")).toBe(true);
+
+    // Explicit inline chip click on `candidate_end`
+    const explicitSnap = await apiJson<{
+      snapped: boolean;
+      atUs: number;
+      state: TempoSerializedState;
+    }>(`/api/tempo/songs/${songId}/snap-bar`, {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "candidate_end",
+        groupId: prop.versions[0]!.groupId,
+        startUs: prop.versions[0]!.startUs,
+        endUs: prop.versions[0]!.endUs,
+        candidate: {
+          id: "chip_end_1",
+          role: "release",
+          atUs: 2_315_000,
+          targetSec: 2.315,
+          deltaMs: 25,
+          confidence: 0.92,
+          label: "Decay end",
+        },
+      }),
+    });
+    expect(explicitSnap.snapped).toBe(true);
+    expect(explicitSnap.atUs).toBe(2_315_000);
+
+    // Phase 2: Reconstruct Pattern (Synth) on candidate group, then fetch 32-bit float `synth` and `span` WAVs
+    const activeGroup = explicitSnap.state.soundProposal!.versions[0]!;
+    const reconCand = await apiJson<{
+      reconstruct: { auditionCandidateId: string; hasSynthPattern: boolean };
+      state: TempoSerializedState;
+    }>(`/api/tempo/songs/${songId}/sounds/reconstruct`, {
+      method: "POST",
+      body: JSON.stringify({
+        groupId: activeGroup.groupId,
+      }),
+    });
+    expect(reconCand.reconstruct.hasSynthPattern).toBe(true);
+    expect(reconCand.state.soundProposal!.versions[0]?.hasSynthPattern).toBe(true);
+
+    const [synthRes, spanRes] = await Promise.all([
+      fetch(
+        `${origin}/api/tempo/songs/${songId}/sound-audition?candidateId=${encodeURIComponent(reconCand.reconstruct.auditionCandidateId)}&mode=synth`,
+      ),
+      fetch(
+        `${origin}/api/tempo/songs/${songId}/sound-audition?candidateId=${encodeURIComponent(reconCand.reconstruct.auditionCandidateId)}&mode=span`,
+      ),
+    ]);
+    expect(synthRes.status).toBe(200);
+    expect(spanRes.status).toBe(200);
+    const synthBuf = Buffer.from(await synthRes.arrayBuffer());
+    expect(synthBuf.readUInt16LE(20)).toBe(3); // 32-bit IEEE float RIFF WAV
+    expect(synthBuf.readUInt32LE(24)).toBe(44_100); // Native sample rate preserved
+    const synthPcm = decodeWavInt16Mono(synthBuf);
+    expect(synthPcm.some((v) => Math.abs(v) > 200)).toBe(true);
   });
 });
