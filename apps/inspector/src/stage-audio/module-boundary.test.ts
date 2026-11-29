@@ -83,7 +83,10 @@ describe("stage-audio module boundary", () => {
   });
 
   it("resolves the hardened ensomi v2 kernel contract cleanly in TypeScript and Vitest", () => {
-    expect(Object.keys(ensomi)).toHaveLength(63);
+    expect(Object.keys(ensomi)).toHaveLength(66);
+    expect(typeof ensomi.resolveSemanticBarSnaps).toBe("function");
+    expect(typeof ensomi.dedupSoundAnchors).toBe("function");
+    expect(typeof ensomi.sanitizeSoundAnchors).toBe("function");
     expect(typeof DagScheduler).toBe("function");
     expect(typeof ReactiveKernelStore).toBe("function");
     expect(usToSec(secToUs(1.25))).toBeCloseTo(1.25, 6);

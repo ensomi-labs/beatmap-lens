@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import wave
 
 import numpy as np
@@ -874,7 +875,8 @@ class SoundPrototypeFallbackAndSeamTest(unittest.TestCase):
             stereo = np.column_stack([sig, 0.92 * sig])
             write_wav(wav_path, stereo, rate=RATE)
 
-            server = daemon.DaemonServer(engine=daemon.TempoEngine(backend="dsp"))
+            with mock.patch.dict(os.environ, {"TEMPO_SOUND_ENGINE": "fallback"}):
+                server = daemon.DaemonServer(engine=daemon.TempoEngine(backend="dsp"))
             try:
                 prep = server.dispatch_sync("prepare_sound_track", {"audioPath": str(wav_path)})
                 self.assertEqual(prep["sampleRateHz"], RATE)
@@ -1134,6 +1136,34 @@ class SoundPrototypeFallbackAndSeamTest(unittest.TestCase):
                 self.assertEqual(sp_fmt, 3)
                 self.assertEqual(sp_sr, RATE)
                 self.assertGreater(sp_pcm.size, 100)
+
+                # Semantic bar snaps (`suggest_bar_snaps`) & `sourceRole` contract on active engine
+                try:
+                    import soundfile as _sf  # noqa: F401
+                    import torch as _torch  # noqa: F401
+
+                    expected_engine = "SoundPrototypeEngine"
+                except ImportError:
+                    expected_engine = "FallbackSoundPrototypeEngine"
+                ping = server.dispatch_sync("ping", {})
+                self.assertEqual(ping["soundEngine"], expected_engine)
+                for ver in v0:
+                    self.assertIn(ver["sourceRole"], ("percussive", "bass", "harmony", "vocal_lead"))
+                    for it in ver["items"]:
+                        self.assertIn(it["sourceRole"], ("percussive", "bass", "harmony", "vocal_lead"))
+                        self.assertLessEqual(len(it["anchors"]), 3)
+
+                bar_snaps = server.dispatch_sync(
+                    "suggest_bar_snaps",
+                    {
+                        "audioPath": str(wav_path),
+                        "barKind": "sound_start",
+                        "atUs": 1_040_000,
+                        "soundEndUs": 1_500_000,
+                    },
+                )
+                self.assertLessEqual(len(bar_snaps["snaps"]), 4)
+                self.assertTrue(all(s["role"] != "release" for s in bar_snaps["snaps"]))
             finally:
                 server.close()
 

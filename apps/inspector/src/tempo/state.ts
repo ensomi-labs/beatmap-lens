@@ -1,4 +1,4 @@
-import type { SegmentRegime, SnapRole } from "ensomi";
+import type { SegmentRegime, SnapRole, SoundSourceRole } from "ensomi";
 import type {
   AuditionFilter,
   LandmarkSnapOption,
@@ -43,6 +43,13 @@ export const SOUND_VERSION_KIND_LABELS: Record<SoundVersionKind, string> = {
   chord_split: "Chord voices",
   contrastive_span: "Contrastive",
   residual_complement: "Residual",
+};
+
+export const SOUND_SOURCE_ROLE_LABELS: Record<SoundSourceRole, string> = {
+  percussive: "Percussive",
+  bass: "Bass",
+  harmony: "Harmony",
+  vocal_lead: "Lead / Vocal",
 };
 
 export const SOUND_AUDITION_OPTIONS: readonly {

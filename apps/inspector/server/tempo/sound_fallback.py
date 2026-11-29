@@ -221,6 +221,7 @@ class _StoredCandidate:
     can_split_sublayers: bool
     child_candidate_ids: tuple[str, ...] = ()
     excluded_candidate_ids: tuple[str, ...] = ()
+    source_role: str = "vocal_lead"
     synth_pcm: np.ndarray | None = None
 
 
@@ -456,6 +457,89 @@ class FallbackSoundPrototypeEngine:
                 break
         deduped.sort(key=lambda item: (-item["confidence"], item["atUs"]))
         return deduped
+
+    def suggest_bar_snaps(
+        self,
+        audio_path: str,
+        *,
+        bar_kind: str,
+        at_us: int,
+        sound_start_us: int | None = None,
+        sound_end_us: int | None = None,
+        max_before: int = 2,
+        max_after: int = 2,
+        window_us: int = 300_000,
+        audio_hash: str | None = None,
+    ) -> list[dict]:
+        if bar_kind not in ("sound_start", "sound_end", "beat", "boundary"):
+            raise ValueError(f"Unsupported bar_kind: {bar_kind!r}")
+        track = self._get_track(audio_path, audio_hash=audio_hash)
+        dur = max(1, int(track.duration_us))
+        origin_us = max(0, min(dur, int(at_us)))
+        win = max(1_000, int(window_us))
+        lms = self.suggest_landmarks(
+            audio_path,
+            start_us=max(0, origin_us - win),
+            end_us=min(dur, origin_us + win),
+            audio_hash=audio_hash,
+        )
+        allowed_map = {
+            "sound_start": ("transient_attack", "p_center", "harmonic_change"),
+            "sound_end": ("release", "harmonic_change", "transient_attack"),
+            "beat": ("transient_attack", "p_center", "harmonic_change"),
+            "boundary": ("harmonic_change", "transient_attack", "release", "p_center"),
+        }
+        allowed = set(allowed_map[bar_kind])
+        lo_bound = 0
+        hi_bound = dur
+        if bar_kind == "sound_start" and sound_end_us is not None:
+            hi_bound = min(hi_bound, max(0, int(sound_end_us) - 1))
+        elif bar_kind == "sound_end" and sound_start_us is not None:
+            lo_bound = max(lo_bound, min(dur, int(sound_start_us) + 1))
+
+        before_pool = [
+            lm
+            for lm in lms
+            if lm["role"] in allowed and lo_bound <= int(lm["atUs"]) < origin_us and origin_us - int(lm["atUs"]) <= win
+        ]
+        after_pool = [
+            lm
+            for lm in lms
+            if lm["role"] in allowed and origin_us < int(lm["atUs"]) <= hi_bound and int(lm["atUs"]) - origin_us <= win
+        ]
+
+        def _pick(pool: list[dict], limit: int, direction: str) -> list[dict]:
+            chosen: list[dict] = []
+            for cand in sorted(pool, key=lambda x: (-float(x["confidence"]), abs(int(x["atUs"]) - origin_us))):
+                t_c = int(cand["atUs"])
+                if any(abs(int(existing["atUs"]) - t_c) < 15_000 for existing in chosen):
+                    continue
+                role_s = str(cand["role"])
+                lbl = (
+                    ("Prev attack" if direction == "before" else "Attack transient")
+                    if role_s == "transient_attack"
+                    else ("Decay end" if direction == "before" else "Release tail")
+                    if role_s == "release"
+                    else "Swell entry"
+                    if role_s == "p_center"
+                    else "Chord change"
+                )
+                chosen.append(
+                    {
+                        "atUs": t_c,
+                        "deltaUs": int(t_c - origin_us),
+                        "direction": direction,
+                        "role": role_s,
+                        "semanticLabel": lbl,
+                        "confidence": round(float(cand["confidence"]), 4),
+                    }
+                )
+                if len(chosen) >= max(0, int(limit)):
+                    break
+            chosen.sort(key=lambda x: abs(int(x["deltaUs"])))
+            return chosen
+
+        return _pick(before_pool, max_before, "before") + _pick(after_pool, max_after, "after")
 
     def _estimate_span_and_anchors(
         self,
@@ -746,6 +830,16 @@ class FallbackSoundPrototypeEngine:
             )
             src_mag = raw_perc if comp_mode == "percussive" else raw_harm if comp_mode == "harmonic" else mag
             chars = self._compute_characteristics(src_mag, fw, freqs, s0, hop, sr, st_u, en_u)
+            p_hz_val = chars.get("pitchHz")
+            src_role = (
+                "percussive"
+                if is_perc
+                else "bass"
+                if (isinstance(p_hz_val, (int, float)) and p_hz_val < 165.0)
+                else "harmony"
+                if comp_mode == "compound"
+                else "vocal_lead"
+            )
             stored = _StoredCandidate(
                 candidate_id=cid,
                 audio_path=track.path,
@@ -762,10 +856,12 @@ class FallbackSoundPrototypeEngine:
                 characteristics=chars,
                 can_split_sublayers=can_split,
                 excluded_candidate_ids=rejected_ids,
+                source_role=src_role,
             )
             self._store_candidate(stored)
             item_dict = {
                 "candidateId": cid,
+                "sourceRole": src_role,
                 "label": label,
                 "startUs": st_u,
                 "endUs": en_u,
@@ -874,6 +970,7 @@ class FallbackSoundPrototypeEngine:
             versions.append(
                 {
                     "versionId": f"ver_{probe_tag}_split_group",
+                    "sourceRole": "harmony",
                     "label": f"Split into {len(voice_items)} voices",
                     "kind": "chord_split",
                     "confidence": 0.88,
@@ -887,6 +984,7 @@ class FallbackSoundPrototypeEngine:
                 versions.append(
                     {
                         "versionId": f"ver_{probe_tag}_sub_{idx + 1}",
+                        "sourceRole": v_item["sourceRole"],
                         "label": v_item["label"],
                         "kind": "single",
                         "confidence": round(0.84 - 0.05 * idx, 3),
@@ -961,6 +1059,7 @@ class FallbackSoundPrototypeEngine:
             versions.append(
                 {
                     "versionId": f"ver_{probe_tag}_s{idx + 1}",
+                    "sourceRole": s_item["sourceRole"],
                     "label": s_item["label"],
                     "kind": "single",
                     "confidence": conf,
@@ -987,6 +1086,7 @@ class FallbackSoundPrototypeEngine:
             versions.append(
                 {
                     "versionId": f"ver_{probe_tag}_s3",
+                    "sourceRole": sec_item["sourceRole"],
                     "label": sec_item["label"],
                     "kind": "single",
                     "confidence": 0.81,
@@ -1036,11 +1136,13 @@ class FallbackSoundPrototypeEngine:
                 can_split_sublayers=False,
                 child_candidate_ids=tuple(chord_cids),
                 excluded_candidate_ids=rejected_ids,
+                source_role="harmony",
             )
         )
         versions.append(
             {
                 "versionId": f"ver_{probe_tag}_chord",
+                "sourceRole": "harmony",
                 "label": f"Chord Voices ({len(chord_items)} parts)",
                 "kind": "chord_split",
                 "confidence": 0.79,
@@ -1065,6 +1167,7 @@ class FallbackSoundPrototypeEngine:
         versions.append(
             {
                 "versionId": f"ver_{probe_tag}_compound",
+                "sourceRole": "harmony",
                 "label": comp_item["label"],
                 "kind": "compound",
                 "confidence": 0.76,
@@ -1185,6 +1288,7 @@ class FallbackSoundPrototypeEngine:
         if en_us - st_us >= 15_000:
             anchors.append({"role": "release", "atUs": en_us, "confidence": 0.85})
 
+        src_role = src.source_role if src is not None else ("percussive" if comp_mode == "percussive" else "vocal_lead")
         new_cid = f"cand_refit_{uuid.uuid4().hex[:10]}"
         stored = _StoredCandidate(
             candidate_id=new_cid,
@@ -1202,6 +1306,7 @@ class FallbackSoundPrototypeEngine:
             characteristics=chars,
             can_split_sublayers=can_split,
             excluded_candidate_ids=src.excluded_candidate_ids if src is not None else (),
+            source_role=src_role,
         )
         self._store_candidate(stored)
 
@@ -1209,6 +1314,7 @@ class FallbackSoundPrototypeEngine:
             "soundId": sound_id,
             "candidateId": new_cid,
             "auditionCandidateId": new_cid,
+            "sourceRole": src_role,
             "label": label,
             "startUs": st_us,
             "endUs": en_us,
@@ -1374,16 +1480,19 @@ class FallbackSoundPrototypeEngine:
         self,
         audio_path: str,
         *,
+        source_candidate_id: str | None = None,
         candidate_id: str | None = None,
         sound_id: str | None = None,
         start_us: int | None = None,
         end_us: int | None = None,
         accepted_sounds: list[dict] | None = None,
+        source_role: str | None = None,
         audio_hash: str | None = None,
     ) -> dict:
         started = time.perf_counter()
+        eff_cid = source_candidate_id if source_candidate_id is not None else candidate_id
         track = self._get_track(audio_path, audio_hash=audio_hash)
-        cand = self._get_candidate(candidate_id) if candidate_id else None
+        cand = self._get_candidate(eff_cid) if eff_cid else None
         if cand is None or (
             start_us is not None
             and end_us is not None
@@ -1393,16 +1502,18 @@ class FallbackSoundPrototypeEngine:
             e_u = int(end_us) if end_us is not None else (cand.end_us if cand is not None else min(track.duration_us, s_u + 250_000))
             refit = self.refit_sound_span(
                 audio_path,
-                sound_id=str(sound_id or candidate_id or "synth"),
+                sound_id=str(sound_id or eff_cid or "synth"),
                 start_us=s_u,
                 end_us=e_u,
-                source_candidate_id=candidate_id,
+                source_candidate_id=eff_cid,
                 accepted_sounds=accepted_sounds,
                 audio_hash=audio_hash,
             )
             cand = self._get_candidate(str(refit["candidateId"]))
             assert cand is not None
 
+        if source_role:
+            cand.source_role = source_role
         synth = self._synthesize_constructive_pattern(track, cand)
         synth_rms = math.sqrt(float(np.mean(synth.astype(np.float64) ** 2)) + 1e-18)
         synth_db = round(float(np.clip(20.0 * math.log10(max(synth_rms, 1e-6)), -72.0, 6.0)), 2)
@@ -1412,13 +1523,23 @@ class FallbackSoundPrototypeEngine:
         return {
             "soundId": str(sound_id) if sound_id else None,
             "candidateId": cand.candidate_id,
+            "synthCandidateId": cand.candidate_id,
             "auditionCandidateId": cand.candidate_id,
+            "sourceRole": cand.source_role,
             "label": cand.label,
             "startUs": cand.start_us,
             "endUs": cand.end_us,
             "endKind": cand.end_kind,
             "anchors": cand.anchors,
             "characteristics": chars,
+            "pattern": {
+                "kind": "percussive_hit" if cand.source_role == "percussive" else "tonal_note",
+                "pitchHz": chars.get("pitchHz"),
+                "attackMs": 2.5,
+                "decayMs": max(10.0, (cand.end_us - cand.start_us) / 1000.0),
+                "subEventsUs": [cand.start_us],
+                "audibilityDb": synth_db,
+            },
             "hasSynthPattern": True,
             "elapsedMs": round((time.perf_counter() - started) * 1000.0, 3),
         }

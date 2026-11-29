@@ -93,6 +93,7 @@ import {
   SEGMENT_REGIME_LABELS,
   SNAP_ROLE_LABELS,
   SOUND_AUDITION_OPTIONS,
+  SOUND_SOURCE_ROLE_LABELS,
   SOUND_VERSION_KIND_LABELS,
   type SoundBarFocus,
   type StageVisualMode,
@@ -5460,10 +5461,13 @@ onBeforeUnmount(() => {
                   class="tempo-version-pill"
                   :class="{ 'is-active': ver.groupId === activeSoundVersion.groupId }"
                   :aria-selected="ver.groupId === activeSoundVersion.groupId"
-                  :title="`${ver.label} · ${SOUND_VERSION_KIND_LABELS[ver.kind]} (${Math.round(ver.confidence * 100)}%)`"
+                  :title="`${ver.label} · ${ver.sourceRole ? `${SOUND_SOURCE_ROLE_LABELS[ver.sourceRole]} · ` : ''}${SOUND_VERSION_KIND_LABELS[ver.kind]} (${Math.round(ver.confidence * 100)}%)`"
                   @click="selectSoundVersion(ver, true)"
                 >
                   <kbd>{{ idx + 1 }}</kbd>
+                  <span v-if="ver.sourceRole" class="tempo-version-pill-role">
+                    {{ SOUND_SOURCE_ROLE_LABELS[ver.sourceRole] }}
+                  </span>
                   <span class="tempo-version-pill-text">{{ ver.label }}</span>
                   <span
                     v-if="formatStartedBeforeClick(ver.startUs, activeSoundProposal.clickUs)"
@@ -5662,6 +5666,10 @@ onBeforeUnmount(() => {
               <div class="prop-row">
                 <span>Layer</span>
                 <span>{{ activeSoundVersion.label }}</span>
+              </div>
+              <div v-if="activeSoundVersion.sourceRole" class="prop-row">
+                <span>Role</span>
+                <span>{{ SOUND_SOURCE_ROLE_LABELS[activeSoundVersion.sourceRole] }}</span>
               </div>
               <div class="prop-row">
                 <span>Span</span>
@@ -6174,6 +6182,10 @@ onBeforeUnmount(() => {
               <div class="prop-row">
                 <span>Sound</span>
                 <span>{{ selectedSound.label }}</span>
+              </div>
+              <div v-if="selectedSound.sourceRole" class="prop-row">
+                <span>Role</span>
+                <span>{{ SOUND_SOURCE_ROLE_LABELS[selectedSound.sourceRole] }}</span>
               </div>
               <div class="prop-row">
                 <span>Span</span>
@@ -6770,6 +6782,16 @@ onBeforeUnmount(() => {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tempo-version-pill-role {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border-radius: 2px;
+  color: var(--ink-secondary);
+  background: var(--field);
+  font-size: var(--text-2xs);
   white-space: nowrap;
 }
 

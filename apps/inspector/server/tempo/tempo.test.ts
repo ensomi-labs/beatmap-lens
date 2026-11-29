@@ -826,7 +826,8 @@ describe("Tempo v2 backend (.ensomi-tempo/, ensomi@v2 KernelSession, SoundProtot
     const v1 = prop1!.versions[0]!;
     expect(v1.actionable).toBe(true);
 
-    // 2. Zero-disk-write Sound Audition WAV (`solo`, `residual`, `mix`) satisfies solo + residual == mix!
+    // 2. Zero-disk-write Sound Audition WAV (`solo`, `residual`, `mix`) preserves exact phase coherence
+    // (`solo == alpha * (mix - residual)` with audibility-floor gain `alpha >= 1`) and zero margin leakage!
     const [soloRes, resiRes, mixRes] = await Promise.all([
       fetch(
         `${origin}/api/tempo/songs/${songId}/sound-audition?candidateId=${encodeURIComponent(v1.auditionCandidateId)}&mode=solo`,
@@ -841,20 +842,46 @@ describe("Tempo v2 backend (.ensomi-tempo/, ensomi@v2 KernelSession, SoundProtot
     expect(soloRes.status).toBe(200);
     expect(resiRes.status).toBe(200);
     expect(mixRes.status).toBe(200);
-    expect(Number(soloRes.headers.get("x-sound-end-us"))).toBeGreaterThan(
-      Number(soloRes.headers.get("x-sound-start-us")),
-    );
+    const sliceStartUs = Number(soloRes.headers.get("x-slice-start-us"));
+    const soundStartUs = Number(soloRes.headers.get("x-sound-start-us"));
+    const soundEndUs = Number(soloRes.headers.get("x-sound-end-us"));
+    const audSr = Number(soloRes.headers.get("x-sample-rate-hz")) || 44_100;
+    expect(soundEndUs).toBeGreaterThan(soundStartUs);
     const soloPcm = decodeWavInt16Mono(Buffer.from(await soloRes.arrayBuffer()));
     const resiPcm = decodeWavInt16Mono(Buffer.from(await resiRes.arrayBuffer()));
     const mixPcm = decodeWavInt16Mono(Buffer.from(await mixRes.arrayBuffer()));
     expect(soloPcm.length).toBe(mixPcm.length);
     expect(resiPcm.length).toBe(mixPcm.length);
-    let maxDiff = 0;
-    for (let i = 0; i < mixPcm.length; i += 1) {
-      const diff = Math.abs(soloPcm[i]! + resiPcm[i]! - mixPcm[i]!);
-      if (diff > maxDiff) maxDiff = diff;
+
+    const leadFrames = Math.max(
+      0,
+      Math.floor(((soundStartUs - sliceStartUs) * audSr) / 1_000_000) - 8,
+    );
+    let maxLeadDiff = 0;
+    for (let i = 0; i < leadFrames; i += 1) {
+      expect(Math.abs(soloPcm[i]!)).toBeLessThanOrEqual(2);
+      const d = Math.abs(soloPcm[i]! + resiPcm[i]! - mixPcm[i]!);
+      if (d > maxLeadDiff) maxLeadDiff = d;
     }
-    expect(maxDiff).toBeLessThanOrEqual(3);
+    expect(maxLeadDiff).toBeLessThanOrEqual(3);
+
+    let dotNum = 0;
+    let dotDen = 0;
+    for (let i = 0; i < mixPcm.length; i += 1) {
+      const rawSolo = mixPcm[i]! - resiPcm[i]!;
+      dotNum += soloPcm[i]! * rawSolo;
+      dotDen += rawSolo * rawSolo;
+    }
+    const alpha = dotDen > 0 ? dotNum / dotDen : 1;
+    expect(alpha).toBeGreaterThanOrEqual(0.98);
+    expect(alpha).toBeLessThanOrEqual(8.1);
+    let maxPhaseDiff = 0;
+    for (let i = 0; i < mixPcm.length; i += 1) {
+      const rawSolo = mixPcm[i]! - resiPcm[i]!;
+      const diff = Math.abs(soloPcm[i]! - alpha * rawSolo);
+      if (diff > maxPhaseDiff) maxPhaseDiff = diff;
+    }
+    expect(maxPhaseDiff).toBeLessThanOrEqual(5);
 
     // 3. Synchronous ReadStamp check: placing an overlapping user Sound inside guess1's window marks versions STALE!
     await apiJson(`/api/tempo/songs/${songId}/edit`, {
@@ -2480,6 +2507,15 @@ describe("Tempo v2 backend (.ensomi-tempo/, ensomi@v2 KernelSession, SoundProtot
     );
     const prop = guessRes.state.soundProposal!;
     expect(prop.versions.every((v) => v.kind !== "residual_complement")).toBe(true);
+    expect(
+      prop.versions.every(
+        (v) =>
+          v.sourceRole === "percussive" ||
+          v.sourceRole === "bass" ||
+          v.sourceRole === "harmony" ||
+          v.sourceRole === "vocal_lead",
+      ),
+    ).toBe(true);
 
     // Explicit inline chip click on `candidate_end`
     const explicitSnap = await apiJson<{

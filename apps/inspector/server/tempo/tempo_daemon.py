@@ -2956,6 +2956,55 @@ class TempoEngine:
             "elapsedMs": round((time.perf_counter() - started) * 1000.0, 3),
         }
 
+    def suggest_bar_snaps(
+        self,
+        params: dict,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
+        started = time.perf_counter()
+        _check_cancel(cancel_event)
+        raw_sha = params.get("audioHash") or params.get("audioSha256") or params.get("audio_hash")
+        audio_path = str(params["audioPath"])
+        bar_kind = str(params.get("barKind") or "beat")
+        at_us = int(params["atUs"])
+        sound_start_us = int(params["soundStartUs"]) if params.get("soundStartUs") is not None else None
+        sound_end_us = int(params["soundEndUs"]) if params.get("soundEndUs") is not None else None
+        max_before = int(params.get("maxBefore", 2))
+        max_after = int(params.get("maxAfter", 2))
+        window_us = int(params.get("windowUs", 300_000))
+        audio_hash = str(raw_sha) if raw_sha else None
+
+        fn = getattr(self.sound_engine, "suggest_bar_snaps", None)
+        if callable(fn):
+            snaps = fn(
+                audio_path,
+                bar_kind=bar_kind,
+                at_us=at_us,
+                sound_start_us=sound_start_us,
+                sound_end_us=sound_end_us,
+                max_before=max_before,
+                max_after=max_after,
+                window_us=window_us,
+                audio_hash=audio_hash,
+            )
+        else:
+            snaps = self._get_fallback_sound_engine().suggest_bar_snaps(
+                audio_path,
+                bar_kind=bar_kind,
+                at_us=at_us,
+                sound_start_us=sound_start_us,
+                sound_end_us=sound_end_us,
+                max_before=max_before,
+                max_after=max_after,
+                window_us=window_us,
+                audio_hash=audio_hash,
+            )
+        _check_cancel(cancel_event)
+        return {
+            "snaps": snaps,
+            "elapsedMs": round((time.perf_counter() - started) * 1000.0, 3),
+        }
+
     def guess_sounds(
         self,
         params: dict,
@@ -3014,11 +3063,12 @@ class TempoEngine:
         _check_cancel(cancel_event)
         raw_sha = params.get("audioHash") or params.get("audioSha256") or params.get("audio_hash")
         audio_path = str(params["audioPath"])
-        cand_id = str(params["candidateId"]) if params.get("candidateId") else None
+        cand_id = str(params["candidateId"] if params.get("candidateId") else params["sourceCandidateId"]) if (params.get("candidateId") or params.get("sourceCandidateId")) else None
         sound_id = str(params["soundId"]) if params.get("soundId") else None
         start_us = int(params["startUs"]) if params.get("startUs") is not None else None
         end_us = int(params["endUs"]) if params.get("endUs") is not None else None
         accepted_sounds = list(params["acceptedSounds"]) if params.get("acceptedSounds") is not None else None
+        source_role = str(params["sourceRole"]) if params.get("sourceRole") else None
         audio_hash = str(raw_sha) if raw_sha else None
 
         reconstruct_fn = getattr(self.sound_engine, "reconstruct_sound_pattern", None)
@@ -3030,6 +3080,7 @@ class TempoEngine:
                 start_us=start_us,
                 end_us=end_us,
                 accepted_sounds=accepted_sounds,
+                source_role=source_role,
                 audio_hash=audio_hash,
             )
         else:
@@ -3041,6 +3092,7 @@ class TempoEngine:
                 start_us=start_us,
                 end_us=end_us,
                 accepted_sounds=accepted_sounds,
+                source_role=source_role,
                 audio_hash=audio_hash,
             )
         _check_cancel(cancel_event)
@@ -3123,6 +3175,8 @@ class DaemonServer:
             return {
                 "pong": True,
                 "providerKind": self.engine.provider_kind(),
+                "soundEngine": type(self.engine.sound_engine).__name__,
+                "soundDevice": str(getattr(self.engine.sound_engine, "device", "cpu")),
                 "cachedTracks": len(self.engine.cache),
             }
         if method == "prepare":
@@ -3183,6 +3237,8 @@ class DaemonServer:
                 cancel_event=cancel_event,
                 audio_hash=str(raw_hash) if raw_hash else None,
             )
+        if method == "suggest_bar_snaps":
+            return self.engine.suggest_bar_snaps(params, cancel_event=cancel_event)
         if method == "guess_sounds":
             return self.engine.guess_sounds(params, cancel_event=cancel_event)
         if method == "refit_sound_span":
@@ -3280,7 +3336,7 @@ class DaemonServer:
                     with self._cancel_lock:
                         self._active[req_id] = cancel_ev
 
-                if method in ("suggest_snaps", "suggest_landmarks"):
+                if method in ("suggest_snaps", "suggest_landmarks", "suggest_bar_snaps"):
                     pool = self._snap_pool
                 elif method in ("guess_sounds", "refit_sound_span", "reconstruct_sound_pattern"):
                     pool = self._sound_pool

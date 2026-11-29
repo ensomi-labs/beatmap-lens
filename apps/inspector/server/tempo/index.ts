@@ -11,6 +11,7 @@ import {
   type BoundaryId,
   bumpEntityCounter,
   type ConstraintIntent,
+  createInitialKernelState,
   type DeltaOp,
   entityId,
   evaluateGroupInState,
@@ -28,6 +29,8 @@ import {
   type ReadStamp,
   rangeUs,
   resolveBarSnap,
+  resolveSemanticBarSnaps,
+  revision,
   type SegmentId,
   type SegmentRegime,
   type SnapBarTarget,
@@ -38,6 +41,7 @@ import {
   type SoundEndKind,
   type SoundFacet,
   type SoundId,
+  type SoundSourceRole,
   type SpecialistRegistry,
   sampleIndex,
   type UnbeatId,
@@ -71,6 +75,7 @@ import {
   SessionOfferMetadataRegistry,
   SNAP_ROLES,
   SOUND_AUDITION_MODES,
+  SOUND_SOURCE_ROLES,
   type SoundAuditionMode,
   type SoundGroupMetadata,
   type SoundOfferMetadata,
@@ -110,6 +115,7 @@ export const DEFAULT_MAX_ACTIVE_HOSTS = 8;
 
 const repoRoot = fileURLToPath(new URL("../../../..", import.meta.url));
 const SNAP_ROLE_SET = new Set<string>(SNAP_ROLES);
+const SOUND_SOURCE_ROLE_SET = new Set<string>(SOUND_SOURCE_ROLES);
 
 const LOOPBACK_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -903,6 +909,13 @@ function normalizeSnapRole(role: string | undefined): SnapRole {
   return "transient_attack";
 }
 
+function normalizeSoundSourceRole(raw: unknown): SoundSourceRole | undefined {
+  if (typeof raw === "string" && SOUND_SOURCE_ROLE_SET.has(raw)) {
+    return raw as SoundSourceRole;
+  }
+  return undefined;
+}
+
 function landmarkLabelForRole(role: SnapRole, targetKind?: string, deltaUs = 0): string {
   if (targetKind === "sound_start" || targetKind === "candidate_start") {
     if (role === "transient_attack") return deltaUs < 0 ? "Prev attack" : "Attack transient";
@@ -942,7 +955,10 @@ export function curateSemanticSnapOptions(
     startUs?: number | undefined;
     endUs?: number | undefined;
     minSpacingUs?: number | undefined;
+    maxDistanceUs?: number | undefined;
     generation?: number | undefined;
+    state?: KernelState | null | undefined;
+    barId?: string | undefined;
   } = {},
 ): LandmarkSnapOptionView[] {
   const targetKind = options.targetKind;
@@ -951,31 +967,177 @@ export function curateSemanticSnapOptions(
   const isStart = targetKind === "sound_start" || targetKind === "candidate_start";
   const isEnd = targetKind === "sound_end" || targetKind === "candidate_end";
 
-  let filtered = rawLandmarks.filter((c) => {
-    const atUs = Number(c.atUs);
-    if (!Number.isFinite(atUs)) return false;
-    if ((isStart || isEnd) && Math.abs(atUs - originUs) < 500) return false;
-    if (isStart) {
-      if (c.role === "release") return false;
-      if (options.endUs !== undefined && atUs > options.endUs - 10_000) return false;
-    } else if (isEnd) {
-      if (options.startUs !== undefined && atUs <= options.startUs + 10_000) return false;
-      if (c.role === "p_center") return false;
-    }
-    return true;
-  });
-
-  if (isEnd && filtered.length === 0) {
-    filtered = rawLandmarks.filter((c) => {
+  if (targetKind !== undefined) {
+    const validInput = rawLandmarks.filter((c) => {
       const atUs = Number(c.atUs);
-      return (
-        Number.isFinite(atUs) &&
-        Math.abs(atUs - originUs) >= 500 &&
-        (options.startUs === undefined || atUs > options.startUs + 10_000)
+      if (!Number.isFinite(atUs) || atUs < 0) return false;
+      if ((isStart || isEnd) && Math.abs(atUs - originUs) < 500) return false;
+      return true;
+    });
+    if (validInput.length === 0) return [];
+
+    let maxCoord = Math.max(0, originUs, options.endUs ?? 0, options.startUs ?? 0);
+    let maxDistObserved = 300_000;
+    for (const c of validInput) {
+      const atUs = Number(c.atUs);
+      if (atUs > maxCoord) maxCoord = atUs;
+      const dist = Math.abs(atUs - originUs);
+      if (dist > maxDistObserved) maxDistObserved = dist;
+    }
+    const maxDistanceUs = Math.max(1_000, options.maxDistanceUs ?? maxDistObserved);
+    const durUs = maxCoord + 1_000_000;
+    const clampedOrigin = Math.max(0, originUs);
+
+    let evalState: KernelState;
+    let bar: SnapBarTarget;
+    if (
+      targetKind === "boundary" &&
+      options.state &&
+      options.barId &&
+      options.state.boundaries.has(options.barId as BoundaryId)
+    ) {
+      evalState = options.state;
+      bar = { kind: "boundary", id: options.barId as BoundaryId };
+    } else {
+      const baseState = createInitialKernelState(
+        {
+          audioHash: "snap_eval",
+          sampleRateHz: 48_000,
+          sampleCount: sampleIndex(Math.max(48_000, Math.ceil((durUs / 1_000_000) * 48_000))),
+          durationUs: us(durUs),
+        },
+        { rootSegmentId: entityId("segment", "s0") },
       );
+      if (isStart) {
+        const sid = entityId("sound", "s_snap");
+        const maxStartUs =
+          options.endUs !== undefined ? Math.max(clampedOrigin + 1, options.endUs - 9_999) : durUs;
+        const sounds = new Map(baseState.sounds);
+        sounds.set(sid, {
+          id: sid,
+          startUs: us(clampedOrigin),
+          endUs: us(maxStartUs),
+          endKind: "observed",
+          provenance: { kind: "import" },
+          anchors: [{ role: "transient_attack", atUs: us(clampedOrigin) }],
+          revision: revision(1),
+        });
+        evalState = { ...baseState, sounds };
+        bar = { kind: "sound_start", id: sid };
+      } else if (isEnd) {
+        const sid = entityId("sound", "s_snap");
+        const minEndUs = options.startUs !== undefined ? Math.max(0, options.startUs + 10_000) : 0;
+        const effEndUs = Math.max(minEndUs + 1, clampedOrigin);
+        const sounds = new Map(baseState.sounds);
+        sounds.set(sid, {
+          id: sid,
+          startUs: us(minEndUs),
+          endUs: us(effEndUs),
+          endKind: "observed",
+          provenance: { kind: "import" },
+          anchors: [{ role: "transient_attack", atUs: us(minEndUs) }],
+          revision: revision(1),
+        });
+        evalState = { ...baseState, sounds };
+        bar = { kind: "sound_end", id: sid };
+      } else if (targetKind === "boundary") {
+        const bid = entityId("boundary", "b_snap");
+        const bndAt = Math.min(durUs - 1, Math.max(1, clampedOrigin));
+        const sLeft = entityId("segment", "s_left");
+        const sRight = entityId("segment", "s_right");
+        const boundaries = new Map(baseState.boundaries);
+        boundaries.set(bid, {
+          id: bid,
+          atUs: us(bndAt),
+          provenance: { kind: "import" },
+          revision: revision(1),
+        });
+        evalState = {
+          ...baseState,
+          boundaries,
+          segments: [
+            { ...baseState.segments[0]!, id: sLeft, startUs: us(0), endUs: us(bndAt) },
+            { ...baseState.segments[0]!, id: sRight, startUs: us(bndAt), endUs: us(durUs) },
+          ],
+        };
+        bar = { kind: "boundary", id: bid };
+      } else {
+        const bid = entityId("beat", "bt_snap");
+        const beats = new Map(baseState.beats);
+        beats.set(bid, {
+          id: bid,
+          atUs: us(clampedOrigin),
+          provenance: { kind: "import" },
+          revision: revision(1),
+        });
+        evalState = { ...baseState, beats };
+        bar = { kind: "beat", id: bid };
+      }
+    }
+
+    let sem = resolveSemanticBarSnaps(evalState, bar, {
+      atUs: us(clampedOrigin),
+      candidates: validInput,
+      maxDistanceUs,
+      minSeparationUs: minSpacingUs,
+      maxBefore: 2,
+      maxAfter: 2,
+    });
+    if (isEnd && sem.before.length === 0 && sem.after.length === 0) {
+      sem = resolveSemanticBarSnaps(evalState, bar, {
+        atUs: us(clampedOrigin),
+        candidates: validInput,
+        maxDistanceUs,
+        minSeparationUs: minSpacingUs,
+        maxBefore: 2,
+        maxAfter: 2,
+        roles: SNAP_ROLES,
+      });
+    }
+
+    // Enforce >= minSpacingUs across the origin boundary as well as within each side
+    const combinedRanked = [...sem.before, ...sem.after].sort(
+      (a, b) =>
+        Number(a.distanceUs) - Number(b.distanceUs) ||
+        b.candidate.confidence - a.candidate.confidence ||
+        Number(a.atUs) - Number(b.atUs),
+    );
+    const chosen: SnapCandidate[] = [];
+    for (const res of combinedRanked) {
+      const atUs = Number(res.atUs);
+      if (chosen.every((existing) => Math.abs(Number(existing.atUs) - atUs) >= minSpacingUs)) {
+        chosen.push(res.candidate);
+      }
+    }
+
+    if (isStart || isEnd) {
+      chosen.sort((a, b) => Number(a.atUs) - Number(b.atUs));
+    } else {
+      chosen.sort(
+        (a, b) =>
+          Math.abs(Number(a.atUs) - originUs) - Math.abs(Number(b.atUs) - originUs) ||
+          b.confidence - a.confidence,
+      );
+    }
+
+    return chosen.slice(0, 4).map((c, idx) => {
+      const atUs = Number(c.atUs);
+      const deltaUs = atUs - originUs;
+      return {
+        id: `lm_${gen}_${idx + 1}`,
+        role: c.role,
+        atUs,
+        targetSec: usToSec(c.atUs),
+        deltaMs: Number((deltaUs / 1000).toFixed(2)),
+        confidence: c.confidence,
+        label: landmarkLabelForRole(c.role, targetKind, deltaUs),
+        ...(c.soundId !== undefined ? { soundId: c.soundId } : {}),
+        ...(c.spanEndUs !== undefined ? { spanEndUs: Number(c.spanEndUs) } : {}),
+      };
     });
   }
 
+  const filtered = rawLandmarks.filter((c) => Number.isFinite(Number(c.atUs)));
   const preceding = filtered
     .filter((c) => Number(c.atUs) < originUs)
     .sort(
@@ -1013,15 +1175,11 @@ export function curateSemanticSnapOptions(
     }
   }
 
-  if (isStart || isEnd) {
-    chosen.sort((a, b) => Number(a.atUs) - Number(b.atUs));
-  } else {
-    chosen.sort(
-      (a, b) =>
-        Math.abs(Number(a.atUs) - originUs) - Math.abs(Number(b.atUs) - originUs) ||
-        b.confidence - a.confidence,
-    );
-  }
+  chosen.sort(
+    (a, b) =>
+      Math.abs(Number(a.atUs) - originUs) - Math.abs(Number(b.atUs) - originUs) ||
+      b.confidence - a.confidence,
+  );
 
   return chosen.slice(0, 4).map((c, idx) => {
     const atUs = Number(c.atUs);
@@ -1444,6 +1602,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
           const soundId = entityId("sound", `sgs_${tag}_${vIdx + 1}_${iIdx + 1}`);
           const anchors = normalizeSoundAnchors(item.anchors ?? [], itemStart, itemEnd);
           const characteristics = cleanCharacteristics(item.characteristics);
+          const itemSourceRole = normalizeSoundSourceRole(item.sourceRole);
 
           stagedOffers.push({
             offerId,
@@ -1451,6 +1610,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
             soundId,
             candidateId: item.candidateId,
             auditionCandidateId: item.candidateId,
+            ...(itemSourceRole !== undefined ? { sourceRole: itemSourceRole } : {}),
             label: item.label,
             kind: versionKind,
             startUs: itemStart,
@@ -1510,11 +1670,15 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
 
           const vStart = Math.min(Math.max(0, durUs - 1_000), Math.max(0, Math.round(ver.startUs)));
           const vEnd = Math.min(durUs, Math.max(vStart + 1_000, Math.round(ver.endUs)));
+          const verSourceRole =
+            normalizeSoundSourceRole(ver.sourceRole) ??
+            stagedOffers.find((o) => o.groupId === groupId)?.sourceRole;
 
           stagedGroups.push({
             groupId,
             proposalId,
             versionIndex: groupDrafts.length + 1,
+            ...(verSourceRole !== undefined ? { sourceRole: verSourceRole } : {}),
             label: ver.label,
             kind: ver.kind,
             confidence: ver.confidence,
@@ -2593,10 +2757,12 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
       effectiveCandidateId = refitted.auditionCandidateId ?? refitted.candidateId;
       if (host) {
         const prevMeta = host.registry.soundEntities.get(persistedSound.id);
+        const refitRole = normalizeSoundSourceRole(refitted.sourceRole) ?? prevMeta?.sourceRole;
         host.registry.soundEntities.set(persistedSound.id, {
           soundId: persistedSound.id,
           candidateId: refitted.candidateId,
           auditionCandidateId: effectiveCandidateId,
+          ...(refitRole !== undefined ? { sourceRole: refitRole } : {}),
           label: prevMeta?.label ?? refitted.label ?? "Accepted sound",
           kind: prevMeta?.kind ?? "single",
           canSplitSublayers: prevMeta?.canSplitSublayers ?? true,
@@ -3488,10 +3654,12 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
       assertHostMatchesLiveWorkspace(host, guard);
 
       const auditionCandidateId = refitted.auditionCandidateId ?? refitted.candidateId;
+      const refitRole = normalizeSoundSourceRole(refitted.sourceRole) ?? prevMeta?.sourceRole;
       host.recordSoundEntityMeta({
         soundId,
         candidateId: refitted.candidateId,
         auditionCandidateId,
+        ...(refitRole !== undefined ? { sourceRole: refitRole } : {}),
         label: prevMeta?.label ?? refitted.label ?? "Accepted sound",
         kind: prevMeta?.kind ?? "single",
         canSplitSublayers:
@@ -3628,6 +3796,9 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
         const itemCandId = isTargetItem ? refitted.candidateId : oldOMeta.candidateId;
         const itemAudId = isTargetItem ? auditionCandidateId : oldOMeta.auditionCandidateId;
         const itemKind = oldOMeta.kind;
+        const itemRole = isTargetItem
+          ? (normalizeSoundSourceRole(refitted.sourceRole) ?? oldOMeta.sourceRole)
+          : oldOMeta.sourceRole;
 
         host.registry.soundOffers.set(newOfferId, {
           offerId: newOfferId,
@@ -3635,6 +3806,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
           soundId: newSoundId,
           candidateId: itemCandId,
           auditionCandidateId: itemAudId,
+          ...(itemRole !== undefined ? { sourceRole: itemRole } : {}),
           label: oldOMeta.label,
           kind: itemKind,
           startUs: itemLo,
@@ -3679,10 +3851,16 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
           ? auditionCandidateId
           : (oldGMeta?.auditionCandidateId ?? auditionCandidateId);
 
+      const groupRole =
+        isTargetGrp && oldGrp.offerIds.length === 1
+          ? (normalizeSoundSourceRole(refitted.sourceRole) ?? oldGMeta?.sourceRole)
+          : oldGMeta?.sourceRole;
+
       host.registry.soundGroups.set(newGroupId, {
         groupId: newGroupId,
         proposalId: nextPropId,
         versionIndex: nextGroups.length + 1,
+        ...(groupRole !== undefined ? { sourceRole: groupRole } : {}),
         label: oldGMeta?.label ?? oldGrp.label ?? `Candidate ${gIdx + 1}`,
         kind: oldGMeta?.kind ?? "single",
         confidence: oldGMeta?.confidence ?? 0.85,
@@ -3781,14 +3959,16 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
           ? Math.round(body.endUs)
           : Number(snd.endUs);
 
+      const requestedRole = normalizeSoundSourceRole(body.sourceRole) ?? prevMeta?.sourceRole;
       const recon = await daemon.reconstructSoundPattern(
         {
           audioPath: song.audioPath,
-          candidateId: prevMeta?.auditionCandidateId ?? prevMeta?.candidateId,
+          candidateId: prevMeta?.candidateId ?? prevMeta?.auditionCandidateId,
           soundId,
           startUs,
           endUs,
           acceptedSounds: otherAccepted,
+          ...(requestedRole !== undefined ? { sourceRole: requestedRole } : {}),
           audioHash: song.audioSha256 || undefined,
         },
         signal,
@@ -3796,11 +3976,14 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
       signal?.throwIfAborted?.();
       assertHostMatchesLiveWorkspace(host, guard);
 
-      const auditionCandidateId = recon.auditionCandidateId ?? recon.candidateId;
+      const auditionCandidateId =
+        recon.synthCandidateId ?? recon.auditionCandidateId ?? recon.candidateId;
+      const resolvedRole = normalizeSoundSourceRole(recon.sourceRole) ?? requestedRole;
       host.recordSoundEntityMeta({
         soundId,
         candidateId: recon.candidateId,
         auditionCandidateId,
+        ...(resolvedRole !== undefined ? { sourceRole: resolvedRole } : {}),
         hasSynthPattern: true,
         label: prevMeta?.label ?? recon.label ?? "Accepted sound",
         kind: prevMeta?.kind ?? "single",
@@ -3815,6 +3998,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
           targetKind: "sound",
           soundId,
           auditionCandidateId,
+          ...(resolvedRole !== undefined ? { sourceRole: resolvedRole } : {}),
           startUs: recon.startUs,
           endUs: recon.endUs,
           hasSynthPattern: true,
@@ -3842,7 +4026,9 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
     const grpMeta = host.registry.soundGroups.get(targetGroupId);
     const offMeta = targetOfferId ? host.registry.soundOffers.get(targetOfferId) : undefined;
     const candidateId =
-      offMeta?.auditionCandidateId ?? offMeta?.candidateId ?? grpMeta?.auditionCandidateId;
+      offMeta?.candidateId ?? offMeta?.auditionCandidateId ?? grpMeta?.auditionCandidateId;
+    const requestedRole =
+      normalizeSoundSourceRole(body.sourceRole) ?? offMeta?.sourceRole ?? grpMeta?.sourceRole;
     const startUs =
       typeof body.startUs === "number" && Number.isFinite(body.startUs)
         ? Math.round(body.startUs)
@@ -3859,6 +4045,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
         startUs,
         endUs,
         acceptedSounds: otherAccepted,
+        ...(requestedRole !== undefined ? { sourceRole: requestedRole } : {}),
         audioHash: song.audioSha256 || undefined,
       },
       signal,
@@ -3866,12 +4053,15 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
     signal?.throwIfAborted?.();
     assertHostMatchesLiveWorkspace(host, guard);
 
-    const auditionCandidateId = recon.auditionCandidateId ?? recon.candidateId;
+    const auditionCandidateId =
+      recon.synthCandidateId ?? recon.auditionCandidateId ?? recon.candidateId;
+    const resolvedRole = normalizeSoundSourceRole(recon.sourceRole) ?? requestedRole;
     if (offMeta && targetOfferId) {
       host.registry.soundOffers.set(targetOfferId, {
         ...offMeta,
         candidateId: recon.candidateId,
         auditionCandidateId,
+        ...(resolvedRole !== undefined ? { sourceRole: resolvedRole } : {}),
         hasSynthPattern: true,
       });
     }
@@ -3881,6 +4071,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
       host.registry.soundGroups.set(targetGroupId, {
         ...grpMeta,
         ...(isSingleOffer ? { auditionCandidateId } : {}),
+        ...(resolvedRole !== undefined ? { sourceRole: resolvedRole } : {}),
         hasSynthPattern: true,
       });
       if (isSingleOffer && targetGrp?.offerIds[0]) {
@@ -3890,6 +4081,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
             ...singleOff,
             candidateId: recon.candidateId,
             auditionCandidateId,
+            ...(resolvedRole !== undefined ? { sourceRole: resolvedRole } : {}),
             hasSynthPattern: true,
           });
         }
@@ -3904,6 +4096,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
         groupId: targetGroupId,
         ...(targetOfferId ? { offerId: targetOfferId } : {}),
         auditionCandidateId,
+        ...(resolvedRole !== undefined ? { sourceRole: resolvedRole } : {}),
         startUs: recon.startUs,
         endUs: recon.endUs,
         hasSynthPattern: true,
@@ -4079,10 +4272,13 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
               },
               signal,
             );
+            const snapRefitRole =
+              normalizeSoundSourceRole(refitted.sourceRole) ?? prevMeta?.sourceRole;
             host.recordSoundEntityMeta({
               soundId: bar.id,
               candidateId: refitted.candidateId,
               auditionCandidateId: refitted.auditionCandidateId ?? refitted.candidateId,
+              ...(snapRefitRole !== undefined ? { sourceRole: snapRefitRole } : {}),
               label: prevMeta?.label ?? refitted.label ?? "Accepted sound",
               kind: prevMeta?.kind ?? "single",
               canSplitSublayers: prevMeta?.canSplitSublayers ?? true,
@@ -4100,7 +4296,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
       };
     }
 
-    // Unified Snap Key (`S`): query `landmarks` specialist around the active bar and call `session.snap`!
+    // Unified Snap Key (`S`): query `landmarks` specialist around the active bar, rank via `session.suggestBarSnaps` (`resolveSemanticBarSnaps`), and call `session.snap`!
     const currentAtUs =
       bar.kind === "beat"
         ? Number(st.beats.get(bar.id)?.atUs ?? 0)
@@ -4122,22 +4318,38 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
     assertHostMatchesLiveWorkspace(host, guard);
 
     const candidates = lmRun.outputs.landmarks ?? [];
+    const semSnaps = session.suggestBarSnaps(bar, {
+      candidates,
+      maxDistanceUs,
+    });
+    const bestSemantic = [...semSnaps.before, ...semSnaps.after].sort(
+      (a, b) =>
+        Number(a.distanceUs) - Number(b.distanceUs) ||
+        b.candidate.confidence - a.candidate.confidence ||
+        Number(a.atUs) - Number(b.atUs),
+    )[0];
     const roles: readonly SnapRole[] | undefined =
       bar.kind === "sound_end"
-        ? ["release", "harmonic_change", "p_center", "transient_attack"]
-        : undefined;
+        ? ["release", "harmonic_change", "transient_attack"]
+        : bar.kind === "sound_start" || bar.kind === "beat"
+          ? ["transient_attack", "p_center", "harmonic_change"]
+          : undefined;
 
-    const preview = resolveBarSnap(session.getState(), bar, {
-      candidates,
-      maxDistanceUs,
-      ...(roles ? { roles } : {}),
-    });
-    const snapRes = session.snap({
-      bar,
-      candidates,
-      maxDistanceUs,
-      ...(roles ? { roles } : {}),
-    });
+    const preview =
+      bestSemantic ??
+      resolveBarSnap(session.getState(), bar, {
+        candidates,
+        maxDistanceUs,
+        ...(roles ? { roles } : {}),
+      });
+    const snapRes = bestSemantic
+      ? session.snap({ bar, candidate: bestSemantic.candidate })
+      : session.snap({
+          bar,
+          candidates,
+          maxDistanceUs,
+          ...(roles ? { roles } : {}),
+        });
 
     // If an accepted Sound's start or end bar snapped, refit its acoustic mask so Solo/Residual stays synced!
     if (snapRes.snapped && (bar.kind === "sound_start" || bar.kind === "sound_end")) {
@@ -4157,10 +4369,12 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
             },
             signal,
           );
+          const snapKeyRole = normalizeSoundSourceRole(refitted.sourceRole) ?? prevMeta?.sourceRole;
           host.recordSoundEntityMeta({
             soundId: bar.id,
             candidateId: refitted.candidateId,
             auditionCandidateId: refitted.auditionCandidateId ?? refitted.candidateId,
+            ...(snapKeyRole !== undefined ? { sourceRole: snapKeyRole } : {}),
             label: prevMeta?.label ?? refitted.label ?? "Accepted sound",
             kind: prevMeta?.kind ?? "single",
             canSplitSublayers: prevMeta?.canSplitSublayers ?? true,
@@ -4659,36 +4873,6 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
             const song = store.getSong(songId);
             const gen = host.beginLayer("micro_assist");
             try {
-              let rawLandmarks: SnapCandidate[] = [];
-              if (host.session) {
-                const durUs = Number(host.session.getState().audio.durationUs);
-                const run = await host.session.scheduler.schedule({
-                  lane: "micro_assist",
-                  scope: rangeUs(
-                    Math.max(0, originUs - halfUs),
-                    Math.min(durUs, originUs + halfUs),
-                  ),
-                  scopeKey: `snaps_${gen}`,
-                  targets: ["landmarks"],
-                });
-                rawLandmarks = [...(run.outputs.landmarks ?? [])];
-              } else {
-                const direct = await daemon.suggestLandmarks(
-                  song.audioPath,
-                  {
-                    startUs: Math.max(0, originUs - halfUs),
-                    endUs: originUs + halfUs,
-                    audioHash: song.audioSha256 || undefined,
-                  },
-                  signal,
-                );
-                rawLandmarks = direct.landmarks.map((lm) => ({
-                  role: normalizeSnapRole(lm.role),
-                  atUs: us(Math.round(lm.atUs)),
-                  confidence: lm.confidence,
-                }));
-              }
-              reassertRequestWorkspace(wsGuard);
               const validTargetKinds = new Set<SnapTargetBarKind>([
                 "beat",
                 "boundary",
@@ -4710,6 +4894,65 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
                 typeof body.endUs === "number" && Number.isFinite(body.endUs)
                   ? Math.round(body.endUs)
                   : undefined;
+              const barIdParam =
+                typeof body.id === "string" && body.id.length > 0 ? body.id : undefined;
+
+              let rawLandmarks: SnapCandidate[] = [];
+              if (host.session) {
+                const durUs = Number(host.session.getState().audio.durationUs);
+                const run = await host.session.scheduler.schedule({
+                  lane: "micro_assist",
+                  scope: rangeUs(
+                    Math.max(0, originUs - halfUs),
+                    Math.min(durUs, originUs + halfUs),
+                  ),
+                  scopeKey: `snaps_${gen}`,
+                  targets: ["landmarks"],
+                });
+                rawLandmarks = [...(run.outputs.landmarks ?? [])];
+              } else if (targetKind !== undefined) {
+                const daemonBarKind =
+                  targetKind === "candidate_start"
+                    ? "sound_start"
+                    : targetKind === "candidate_end"
+                      ? "sound_end"
+                      : targetKind;
+                const barSnapRes = await daemon.suggestBarSnaps(
+                  song.audioPath,
+                  {
+                    barKind: daemonBarKind,
+                    atUs: Math.max(0, originUs),
+                    ...(startUsParam !== undefined ? { soundStartUs: startUsParam } : {}),
+                    ...(endUsParam !== undefined ? { soundEndUs: endUsParam } : {}),
+                    maxBefore: 2,
+                    maxAfter: 2,
+                    windowUs: halfUs,
+                    audioHash: song.audioSha256 || undefined,
+                  },
+                  signal,
+                );
+                rawLandmarks = barSnapRes.snaps.map((sn) => ({
+                  role: normalizeSnapRole(sn.role),
+                  atUs: us(Math.round(sn.atUs)),
+                  confidence: sn.confidence,
+                }));
+              } else {
+                const direct = await daemon.suggestLandmarks(
+                  song.audioPath,
+                  {
+                    startUs: Math.max(0, originUs - halfUs),
+                    endUs: originUs + halfUs,
+                    audioHash: song.audioSha256 || undefined,
+                  },
+                  signal,
+                );
+                rawLandmarks = direct.landmarks.map((lm) => ({
+                  role: normalizeSnapRole(lm.role),
+                  atUs: us(Math.round(lm.atUs)),
+                  confidence: lm.confidence,
+                }));
+              }
+              reassertRequestWorkspace(wsGuard);
 
               const sorted: LandmarkSnapOptionView[] = curateSemanticSnapOptions(
                 rawLandmarks,
@@ -4719,7 +4962,10 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
                   startUs: startUsParam,
                   endUs: endUsParam,
                   minSpacingUs: 15_000,
+                  maxDistanceUs: halfUs,
                   generation: gen,
+                  state: host.session?.getState(),
+                  barId: barIdParam,
                 },
               );
 
@@ -5094,6 +5340,10 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
                   soundId: sMeta.soundId,
                   candidateId: sMeta.candidateId,
                   auditionCandidateId: sMeta.auditionCandidateId,
+                  ...(sMeta.sourceRole !== undefined ? { sourceRole: sMeta.sourceRole } : {}),
+                  ...(sMeta.hasSynthPattern !== undefined
+                    ? { hasSynthPattern: sMeta.hasSynthPattern }
+                    : {}),
                   label: sMeta.label,
                   kind: sMeta.kind,
                   canSplitSublayers: sMeta.canSplitSublayers,

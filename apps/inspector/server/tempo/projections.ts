@@ -17,6 +17,7 @@ import {
   type SoundEndKind,
   type SoundFacet,
   type SoundId,
+  type SoundSourceRole,
   type SpanPolicy,
   usToSec,
 } from "ensomi";
@@ -26,6 +27,13 @@ export const SNAP_ROLES: readonly SnapRole[] = [
   "p_center",
   "harmonic_change",
   "release",
+];
+
+export const SOUND_SOURCE_ROLES: readonly SoundSourceRole[] = [
+  "percussive",
+  "bass",
+  "harmony",
+  "vocal_lead",
 ];
 
 export const SOUND_AUDITION_MODES = ["span", "solo", "synth", "mix", "residual"] as const;
@@ -130,6 +138,7 @@ export interface TempoSoundView {
   timeSec: number;
   endKind: SoundEndKind;
   source: "import" | "rule" | "user" | "offer";
+  sourceRole?: SoundSourceRole;
   label: string;
   kind: SoundVersionKind | "draft" | "manual";
   anchors: TempoSoundAnchorView[];
@@ -203,6 +212,7 @@ export interface TempoSoundVoiceItemView {
   soundId: string;
   candidateId: string;
   auditionCandidateId: string;
+  sourceRole?: SoundSourceRole;
   label: string;
   startUs: number;
   endUs: number;
@@ -221,6 +231,7 @@ export interface TempoSoundVoiceItemView {
 export interface TempoSoundVersionView {
   groupId: string;
   versionIndex: number;
+  sourceRole?: SoundSourceRole;
   label: string;
   kind: SoundVersionKind;
   confidence: number;
@@ -302,6 +313,7 @@ export interface SoundGroupMetadata {
   groupId: OfferGroupId;
   proposalId: OfferProposalId;
   versionIndex: number;
+  sourceRole?: SoundSourceRole;
   label: string;
   kind: SoundVersionKind;
   confidence: number;
@@ -318,6 +330,7 @@ export interface SoundOfferMetadata {
   soundId: SoundId;
   candidateId: string;
   auditionCandidateId: string;
+  sourceRole?: SoundSourceRole;
   hasSynthPattern?: boolean;
   label: string;
   kind: SoundVersionKind;
@@ -333,6 +346,7 @@ export interface AcceptedSoundMetadata {
   soundId: SoundId;
   candidateId?: string;
   auditionCandidateId?: string;
+  sourceRole?: SoundSourceRole;
   hasSynthPattern?: boolean;
   label: string;
   kind: SoundVersionKind | "draft" | "manual";
@@ -931,6 +945,7 @@ export function serializeTempoKernelState(options: {
         })),
         canSplitSublayers: meta?.canSplitSublayers ?? s.provenance.kind !== "import",
         revision: Number(s.revision),
+        ...(meta?.sourceRole !== undefined ? { sourceRole: meta.sourceRole } : {}),
         ...(s.characteristics !== undefined ? { characteristics: s.characteristics } : {}),
         ...(s.voiceGroupId !== undefined ? { voiceGroupId: s.voiceGroupId } : {}),
         ...(s.intents !== undefined ? { intents: s.intents } : {}),
@@ -1057,6 +1072,7 @@ export function serializeTempoKernelState(options: {
               status: evalOff.status,
               actionable: evalOff.actionable,
               accepted: o.status === "accepted",
+              ...(oMeta.sourceRole !== undefined ? { sourceRole: oMeta.sourceRole } : {}),
               ...(oMeta.characteristics !== undefined
                 ? { characteristics: oMeta.characteristics }
                 : {}),
@@ -1069,9 +1085,11 @@ export function serializeTempoKernelState(options: {
           if (items.length === 0) continue;
           const startUs = Math.min(...items.map((i) => i.startUs));
           const endUs = Math.max(...items.map((i) => i.endUs));
+          const resolvedRole = gMeta?.sourceRole ?? items[0]?.sourceRole;
           versions.push({
             groupId: grp.id,
             versionIndex: gMeta?.versionIndex ?? idx + 1,
+            ...(resolvedRole !== undefined ? { sourceRole: resolvedRole } : {}),
             label: gMeta?.label ?? grp.label ?? `Candidate ${idx + 1}`,
             kind: gMeta?.kind ?? (grp.kind as SoundVersionKind | undefined) ?? "single",
             confidence: gMeta?.confidence ?? 0.8,

@@ -9,8 +9,11 @@ import type {
   SoundCharacteristics,
   SoundEndKind,
   SoundFacet,
+  SoundSourceRole,
   SpanPolicy,
 } from "ensomi";
+
+export type { SoundSourceRole };
 
 export const TEMPO_API_PREFIX = "/api/tempo";
 export const LOCAL_HEADER_NAME = "x-beatmap-lens-local";
@@ -164,6 +167,7 @@ export interface TempoSoundView {
   timeSec: number;
   endKind: SoundEndKind;
   source: "import" | "rule" | "user" | "offer";
+  sourceRole?: SoundSourceRole;
   label: string;
   kind: SoundVersionKind | "draft" | "manual";
   anchors: TempoSoundAnchorView[];
@@ -237,6 +241,7 @@ export interface TempoSoundVoiceItemView {
   soundId: string;
   candidateId: string;
   auditionCandidateId: string;
+  sourceRole?: SoundSourceRole;
   label: string;
   startUs: number;
   endUs: number;
@@ -255,6 +260,7 @@ export interface TempoSoundVoiceItemView {
 export interface TempoSoundVersionView {
   groupId: string;
   versionIndex: number;
+  sourceRole?: SoundSourceRole;
   label: string;
   kind: SoundVersionKind;
   confidence: number;
@@ -391,6 +397,7 @@ export interface TempoSoundReconstructResponse extends TempoSongSessionPayload {
     groupId?: string;
     offerId?: string;
     auditionCandidateId: string;
+    sourceRole?: SoundSourceRole;
     startUs: number;
     endUs: number;
     hasSynthPattern: boolean;
@@ -905,6 +912,7 @@ export function reconstructSongSoundPattern(
     offerId?: string;
     startUs?: number;
     endUs?: number;
+    sourceRole?: SoundSourceRole;
   },
   signal?: AbortSignal,
   workspaceDir?: string | null,

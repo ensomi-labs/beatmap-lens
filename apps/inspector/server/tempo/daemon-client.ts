@@ -5,7 +5,13 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import type { SegmentRegime, SnapRole, SoundCharacteristics, SoundEndKind } from "ensomi";
+import type {
+  SegmentRegime,
+  SnapRole,
+  SoundCharacteristics,
+  SoundEndKind,
+  SoundSourceRole,
+} from "ensomi";
 import type { SoundAuditionMode, SoundVersionKind } from "./projections.ts";
 
 export const AUDITION_FILTERS = ["mix", "percussive", "harmonic", "low", "mid", "high"] as const;
@@ -285,8 +291,23 @@ export interface DaemonSuggestLandmarksResponse {
   elapsedMs: number;
 }
 
+export interface DaemonBarSnapItem {
+  atUs: number;
+  deltaUs: number;
+  direction: "before" | "after";
+  role: SnapRole;
+  semanticLabel: string;
+  confidence: number;
+}
+
+export interface DaemonSuggestBarSnapsResponse {
+  snaps: DaemonBarSnapItem[];
+  elapsedMs: number;
+}
+
 export interface DaemonGuessedSoundItem {
   candidateId: string;
+  sourceRole?: SoundSourceRole;
   label: string;
   startUs: number;
   endUs: number;
@@ -302,12 +323,14 @@ export interface DaemonGuessedSoundItem {
 
 export interface DaemonGuessedSoundVersion {
   versionId: string;
+  sourceRole?: SoundSourceRole;
   label: string;
   kind: SoundVersionKind;
   confidence: number;
   auditionCandidateId: string;
   startUs: number;
   endUs: number;
+  endKind?: SoundEndKind;
   items: DaemonGuessedSoundItem[];
 }
 
@@ -322,9 +345,10 @@ export interface DaemonGuessSoundsResponse {
 }
 
 export interface DaemonRefitSoundSpanResponse {
-  soundId: string;
+  soundId?: string;
   candidateId: string;
   auditionCandidateId?: string;
+  sourceRole?: SoundSourceRole;
   label?: string;
   startUs: number;
   endUs: number;
@@ -344,7 +368,9 @@ export interface DaemonRefitSoundSpanResponse {
 export interface DaemonReconstructSoundPatternResponse {
   soundId?: string | null;
   candidateId: string;
+  synthCandidateId?: string;
   auditionCandidateId?: string;
+  sourceRole?: SoundSourceRole;
   label?: string;
   startUs: number;
   endUs: number;
@@ -357,6 +383,7 @@ export interface DaemonReconstructSoundPatternResponse {
         brightness?: number | null;
         loudnessDb?: number | null;
       };
+  pattern?: Record<string, unknown>;
   hasSynthPattern?: boolean;
   elapsedMs?: number;
 }
@@ -684,6 +711,30 @@ export class TempoDaemonClient {
     );
   }
 
+  suggestBarSnaps(
+    audioPath: string,
+    params: {
+      barKind: "sound_start" | "sound_end" | "beat" | "boundary";
+      atUs: number;
+      soundStartUs?: number | undefined;
+      soundEndUs?: number | undefined;
+      maxBefore?: number | undefined;
+      maxAfter?: number | undefined;
+      windowUs?: number | undefined;
+      audioHash?: string | undefined;
+    },
+    signal?: AbortSignal,
+  ): Promise<DaemonSuggestBarSnapsResponse> {
+    return this.request<DaemonSuggestBarSnapsResponse>(
+      "suggest_bar_snaps",
+      {
+        audioPath,
+        ...params,
+      },
+      signal,
+    );
+  }
+
   guessSounds(
     params: {
       audioPath: string;
@@ -722,10 +773,12 @@ export class TempoDaemonClient {
     params: {
       audioPath: string;
       candidateId?: string | undefined;
+      sourceCandidateId?: string | undefined;
       soundId?: string | undefined;
       startUs?: number | undefined;
       endUs?: number | undefined;
       acceptedSounds?: ReadonlyArray<Record<string, unknown>> | undefined;
+      sourceRole?: SoundSourceRole | undefined;
       audioHash?: string | undefined;
     },
     signal?: AbortSignal,

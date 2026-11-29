@@ -27,7 +27,7 @@ class TrackEntry:
     channels: int
     duration_us: int
     pcm: np.ndarray          # float32 [2, N], native sample rate
-    log_mel: np.ndarray      # float32 [n_mels, mel_frames], 100 Hz (10 ms hop)
+    log_mel: np.ndarray      # float32 [n_mels, mel_frames], 100 Hz (10 ms hop, internal analysis ONLY)
     mel_frame_count: int
 
 
@@ -44,12 +44,18 @@ class CandidateRecord:
     characteristics: dict[str, float | None]
     can_split_sublayers: bool
     base_frame: int          # global frame index in HOP_LONG grid
-    hop_length: int          # HOP_LONG (256)
+    hop_length: int          # HOP_LONG (512)
     n_fft: int               # N_FFT_LONG (2048)
     mask_ms: np.ndarray      # float32 [2, F_long, T_mask] in [0, 1] unitary Mid/Side space
+    source_role: str = "vocal_lead"  # "percussive" | "bass" | "harmony" | "vocal_lead"
     pitch_hz: float | None = None
+    band_center_hz: float | None = None
+    voice_f0s: list[float] = field(default_factory=list)
+    preserve_transient_short: bool = False
     sub_candidate_ids: list[str] = field(default_factory=list)
-    synth_pcm: np.ndarray | None = None
+    synth_pcm_lr: np.ndarray | None = None
+    synth_pattern: dict[str, Any] | None = None
+    synth_candidate_id: str | None = None
 
 
 def _compute_file_sha256(audio_path: str) -> str:
@@ -165,6 +171,7 @@ def compute_100hz_log_mel(pcm_stereo: np.ndarray, sample_rate_hz: int, device: t
         win_length=n_fft,
         window=win,
         center=True,
+        pad_mode="reflect" if x_cpu.shape[-1] > n_fft // 2 else "constant",
         return_complex=True,
     )
     # Total stereo power |L|^2 + |R|^2: never cancels anti-phase (L, -L) signals
@@ -186,7 +193,6 @@ class TrackCache:
         self.max_cached_tracks = max(1, int(max_cached_tracks))
         self._entries: OrderedDict[str, TrackEntry] = OrderedDict()
         self._stat_to_hash: dict[tuple[str, int, int], str] = {}
-        self._fb_cache: dict[int, torch.Tensor] = {}
 
     def get_or_load(
         self,
@@ -240,7 +246,7 @@ class TrackCache:
 
 
 class AuditionStore:
-    """LRU store mapping candidate IDs to Mid/Side complex Wiener masks and metadata."""
+    """LRU store mapping candidate IDs to Mid/Side masks, synthesized buffers, and metadata."""
 
     def __init__(self, max_cached_candidates: int = 256) -> None:
         self.max_cached_candidates = max(16, int(max_cached_candidates))
