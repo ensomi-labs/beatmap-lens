@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Ensomi Labs
+
 import type { OsuLazerManiaPixelsPerSecondOptions } from "./types.js";
 
 const referenceViewport = { widthPx: 1024, heightPx: 768 } as const;

@@ -123,4 +123,4 @@ better agent judgment.
 
 ## License
 
-Contributions must be compatible with the MIT License.
+Contributions must be compatible with the Apache License, Version 2.0 ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)).

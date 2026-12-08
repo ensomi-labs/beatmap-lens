@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Ensomi Labs
+
 import type { PiecewiseLinearRenderTimeProjection, RenderTimeProjection } from "./types.js";
 
 export function projectTime(projection: RenderTimeProjection, timeMs: number): number {
