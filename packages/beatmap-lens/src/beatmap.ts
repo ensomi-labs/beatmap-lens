@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Ensomi Labs
+
 import { toManiaChart } from "./mania.js";
 import { getLastPropertyValue, parseOsu } from "./parser.js";
 import type { Beatmap, BeatmapAudio, ParseBeatmapOptions } from "./types.js";

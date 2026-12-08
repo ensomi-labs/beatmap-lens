@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Ensomi Labs
+
 import { osuLazerManiaPixelsPerSecond } from "./osu-lazer.js";
 import { renderDefaults } from "./render-defaults.js";
 import { createRenderSceneFromProjection, resolveRenderSceneStyle } from "./render-scene.js";

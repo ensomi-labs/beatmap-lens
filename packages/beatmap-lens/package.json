@@ -9,7 +9,7 @@
     "parser",
     "svg"
   ],
-  "license": "MIT",
+  "license": "Apache-2.0",
   "homepage": "https://github.com/ensomi-labs/beatmap-lens#readme",
   "repository": {
     "type": "git",
@@ -22,7 +22,9 @@
   "type": "module",
   "sideEffects": false,
   "files": [
-    "dist"
+    "dist",
+    "LICENSE",
+    "NOTICE"
   ],
   "main": "./dist/index.js",
   "module": "./dist/index.js",

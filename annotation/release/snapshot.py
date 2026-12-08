@@ -223,7 +223,12 @@ def _validate_mit_license(content: bytes) -> None:
 
 def _mit_license() -> bytes:
     path = REPO / "LICENSE"
-    content = path.read_bytes() if path.is_file() else ("MIT License\n\nCopyright (c) 2026 ensomi contributors\n\n" + MIT_TERMS).encode("utf-8")
+    if path.is_file():
+        repo_content = path.read_bytes()
+        if repo_content.startswith(b"MIT License\n\n"):
+            _validate_mit_license(repo_content)
+            return repo_content
+    content = ("MIT License\n\nCopyright (c) 2026 Ensomi Labs\n\n" + MIT_TERMS).encode("utf-8")
     _validate_mit_license(content)
     return content
 
@@ -349,7 +354,7 @@ def _exporter_files(projection: dict) -> dict[str, str]:
     _fail(isinstance(collector_files, dict) and bool(collector_files), "Collector must record its implementation file hashes")
     result = deepcopy(collector_files)
     files = list((REPO / "annotation/release").glob("*.py")) + [REPO / "annotation/playback_rate.py", REPO / "pyproject.toml", REPO / "uv.lock"]
-    if (REPO / "LICENSE").is_file():
+    if (REPO / "LICENSE").is_file() and (REPO / "LICENSE").read_bytes().startswith(b"MIT License\n\n"):
         files.append(REPO / "LICENSE")
     for path in files:
         result[path.relative_to(REPO).as_posix()] = sha256_bytes(path.read_bytes())

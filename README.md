@@ -141,4 +141,4 @@ together with its `.workflow-objects`.
 
 ## License
 
-MIT
+Apache-2.0 ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). Future open datasets use `CC-BY-4.0`; already-published snapshots of `sed-i/mania-pattern-annotations` (through `v4`) remain under MIT.

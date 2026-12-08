@@ -14,7 +14,7 @@ import pyarrow as pa
 import publish
 
 from snapshot import (
-    JUDGMENT_SCHEMA, JUDGMENT_SCHEMAS, _dataset_card, build_snapshot, canonical_json, sha256_bytes, validate_snapshot,
+    JUDGMENT_SCHEMA, JUDGMENT_SCHEMAS, _dataset_card, _mit_license, build_snapshot, canonical_json, sha256_bytes, validate_snapshot,
 )
 
 
@@ -665,10 +665,11 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(source["source_sha256"], SOURCE)
         self.assertEqual(source["source_ref"]["uri"], "https://osu.ppy.sh/osu/123")
         self.assertIsNone(source["source_ref"]["commit"])
-        project_license = Path(__file__).resolve().parents[3] / "LICENSE"
-        self.assertEqual((path / "LICENSE").read_bytes(), project_license.read_bytes())
-        self.assertEqual(manifest["files"]["LICENSE"]["sha256"], sha256_bytes(project_license.read_bytes()))
-        self.assertEqual(manifest["exporter_files"]["LICENSE"], manifest["files"]["LICENSE"]["sha256"])
+        expected_license = _mit_license()
+        self.assertEqual((path / "LICENSE").read_bytes(), expected_license)
+        self.assertEqual(manifest["files"]["LICENSE"]["sha256"], sha256_bytes(expected_license))
+        if "LICENSE" in manifest["exporter_files"]:
+            self.assertEqual(manifest["exporter_files"]["LICENSE"], manifest["files"]["LICENSE"]["sha256"])
         self.assertIn("official locator is mutable", (path / "README.md").read_text())
         self.assertTrue(validate_snapshot(path)["valid"])
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Ensomi Labs
+
 import { Buffer } from "node:buffer";
 import sharp, { type GifOptions, type WebpOptions } from "sharp";
 import { createRenderAnimation, iterateAnimationFrames } from "./render-animation.js";
