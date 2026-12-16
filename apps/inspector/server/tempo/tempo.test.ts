@@ -981,6 +981,13 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     expect(scrubbed).not.toContain("span_99");
     expect(scrubbed).not.toContain("sk:deadbeef");
     expect(scrubbed).not.toContain("offer_g1");
+    expect(
+      sanitizeTempoErrorMessage({
+        message: "Plain conflict message",
+        stack: "at /secret/path.ts:1",
+      }),
+    ).toBe("Plain conflict message");
+    expect(sanitizeTempoErrorMessage({ stack: "at /secret/path.ts:1" })).toBe("Request failed.");
 
     // Verify over HTTP too: invalid edit referencing internal IDs never echoes them back!
     const ws = await apiJson<{ songs: TempoSongSummary[] }>("/api/tempo/workspace");
@@ -1322,6 +1329,18 @@ describe("Tempo backend (.ensomi-tempo/ workspace, warm daemon, SessionControlle
     });
     expect(okOpenB.status).toBe(200);
     await okOpenB.json();
+
+    const okOpenInputAliasB = await fetch(`${origin}/api/tempo/songs/${songIdB}/open`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Beatmap-Lens-Local": "1",
+        "X-Tempo-Workspace-Dir": encodeURIComponent(folderB),
+      },
+      body: "{}",
+    });
+    expect(okOpenInputAliasB.status).toBe(200);
+    await okOpenInputAliasB.json();
 
     // 4. GET /api/tempo/songs/:songId is strictly read-only on workspace.json!
     const manifestPathB = join(wsB.workspaceDir, ".ensomi-tempo", "workspace.json");

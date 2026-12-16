@@ -759,6 +759,7 @@ function isValidPersistedSummaryCandidate(
  */
 export class TempoWorkspaceStore {
   private workspaceDir: string | null = null;
+  private workspaceAliases = new Set<string>();
   private stateDir: string | null = null;
   private manifest: TempoWorkspaceManifest | null = null;
   private persistedToDisk = false;
@@ -794,6 +795,16 @@ export class TempoWorkspaceStore {
 
   get currentWorkspaceDir(): string | null {
     return this.workspaceDir;
+  }
+
+  matchesWorkspaceDir(candidate: string): boolean {
+    return this.isOpen && this.workspaceAliases.has(candidate);
+  }
+
+  recordWorkspaceAlias(alias: string): void {
+    if (this.isOpen) {
+      this.workspaceAliases.add(alias);
+    }
   }
 
   get currentStateDir(): string | null {
@@ -1462,6 +1473,12 @@ export class TempoWorkspaceStore {
         songs: sortedSongs,
       };
 
+      if (this.workspaceDir !== workspaceDir) {
+        this.workspaceAliases = new Set([workspaceDir, resolvedInput]);
+      } else {
+        this.workspaceAliases.add(workspaceDir);
+        this.workspaceAliases.add(resolvedInput);
+      }
       this.workspaceDir = workspaceDir;
       this.stateDir = stateDir;
       this.manifest = nextManifest;
