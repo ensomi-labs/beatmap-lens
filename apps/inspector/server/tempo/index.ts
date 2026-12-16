@@ -116,7 +116,10 @@ const INTERNAL_TOKEN_RE =
   /\b(?:sk:[A-Za-z0-9_-]+|\d+:(?:edit|draft_loaded|offer_accept|offer_reject|audio_bound|retract|ready)_[A-Za-z0-9_-]+|(?:offer_b|seg|span|beat|snd|sound|unbeat|offer|batch|evt|snap|ub|kb)[_-][A-Za-z0-9_-]+|b[_-][A-Za-z0-9_-]{2,}|(?:audio_bound|draft_loaded|offer_batch|offer_accept|offer_reject|listen_effort|retract|signal|edit|ready)_\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
 
 export function sanitizeTempoErrorMessage(error: unknown): string {
-  const maybeErr = error as { name?: unknown; code?: unknown } | null | undefined;
+  const maybeErr = error as
+    | { name?: unknown; code?: unknown; message?: unknown }
+    | null
+    | undefined;
   const errCode = typeof maybeErr?.code === "string" ? maybeErr.code : "";
   if (
     error instanceof EnsomiError ||
@@ -128,7 +131,12 @@ export function sanitizeTempoErrorMessage(error: unknown): string {
       "That timing action could not be applied to the current song state."
     );
   }
-  const raw = error instanceof Error ? error.message : String(error ?? "Request failed.");
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof maybeErr?.message === "string"
+        ? maybeErr.message
+        : "Request failed.";
   const redacted = raw
     .replace(/"[^"]*"/g, (quoted) => {
       const inner = quoted.slice(1, -1);
@@ -819,6 +827,7 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
       const expanded = fullPath(explicitDir);
       const canonicalExplicit = await realpath(expanded).catch(() => expanded);
       if (store.isOpen && store.currentWorkspaceDir === canonicalExplicit && !explicitStateDir) {
+        store.recordWorkspaceAlias(expanded);
         if (!store.isPersistedToDisk) {
           await store.persistCurrentWorkspace();
         }
@@ -866,9 +875,9 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
     };
   }
 
-  async function parseCanonicalExpectedWorkspaceHeader(
+  function parseExpectedWorkspaceHeader(
     request: IncomingMessage,
-  ): Promise<{ raw: string; canonical: string } | null> {
+  ): { raw: string; expanded: string } | null {
     const rawExpected = request.headers["x-tempo-workspace-dir"];
     if (typeof rawExpected !== "string" || !rawExpected.trim()) {
       return null;
@@ -881,33 +890,32 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
     }
     if (!decoded) return null;
 
-    let canonical = decoded;
+    let expanded = decoded;
     try {
-      const expanded = fullPath(decoded);
-      canonical = await realpath(expanded).catch(() => expanded);
-    } catch {}
-    return { raw: decoded, canonical };
+      expanded = fullPath(decoded);
+    } catch {
+      // Keep decoded string so non-absolute header values trigger 409 workspace conflict.
+    }
+    return { raw: decoded, expanded };
+  }
+
+  function matchesExpectedWorkspaceHeader(expected: { raw: string; expanded: string }): boolean {
+    return store.matchesWorkspaceDir(expected.expanded) || store.matchesWorkspaceDir(expected.raw);
   }
 
   async function captureAndVerifyRequestWorkspace(
     request: IncomingMessage,
     captureOptions?: { persist?: boolean },
   ): Promise<CapturedWorkspaceGuard> {
-    const parsedHeader = await parseCanonicalExpectedWorkspaceHeader(request);
+    const parsedHeader = parseExpectedWorkspaceHeader(request);
     await ensureInitialWorkspace({ persist: captureOptions?.persist ?? false });
 
-    if (parsedHeader) {
-      if (
-        !store.isOpen ||
-        (store.currentWorkspaceDir !== parsedHeader.canonical &&
-          store.currentWorkspaceDir !== parsedHeader.raw)
-      ) {
-        throw makeWorkspaceConflictError();
-      }
+    if (parsedHeader && !matchesExpectedWorkspaceHeader(parsedHeader)) {
+      throw makeWorkspaceConflictError();
     }
 
     return {
-      expectedHeaderDir: store.currentWorkspaceDir ?? parsedHeader?.canonical ?? null,
+      expectedHeaderDir: store.currentWorkspaceDir ?? parsedHeader?.expanded ?? null,
       targetWorkspaceDir: store.currentWorkspaceDir,
       targetStateDir: store.currentStateDir,
     };
@@ -1747,10 +1755,14 @@ export function createTempoService(options: TempoServiceOptions = {}): TempoServ
       parts.length === 2 &&
       method === "POST"
     ) {
-      const parsedHeaderBefore = await parseCanonicalExpectedWorkspaceHeader(request);
+      const parsedHeaderBefore = parseExpectedWorkspaceHeader(request);
       const preGuard: CapturedWorkspaceGuard | null = store.isOpen
         ? {
-            expectedHeaderDir: parsedHeaderBefore?.canonical ?? null,
+            expectedHeaderDir: parsedHeaderBefore
+              ? matchesExpectedWorkspaceHeader(parsedHeaderBefore)
+                ? store.currentWorkspaceDir
+                : parsedHeaderBefore.expanded
+              : null,
             targetWorkspaceDir: store.currentWorkspaceDir,
             targetStateDir: store.currentStateDir,
           }
