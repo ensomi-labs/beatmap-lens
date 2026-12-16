@@ -14,8 +14,134 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    name: Node ${{ matrix.node }}
+  static:
+    name: Static & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 11.9.0
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check source formatting and lint
+        run: pnpm check:source
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build
+        run: pnpm build
+
+      - name: Check package and corpus scripts
+        run: |
+          pnpm check:package
+          pnpm test:corpus-validator
+          pnpm test:pattern-category-map
+
+  python:
+    name: Python
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 11.9.0
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.11.3'
+          enable-cache: true
+          cache-python: true
+
+      - name: Cache static ffmpeg
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ffmpeg-static/b6.1.1
+          key: ffmpeg-static-b6.1.1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Ensure ffmpeg is installed
+        run: |
+          FFMPEG_CACHE_DIR="$HOME/.cache/ffmpeg-static/b6.1.1"
+          mkdir -p "$FFMPEG_CACHE_DIR"
+          echo "$FFMPEG_CACHE_DIR" >> "$GITHUB_PATH"
+          export PATH="$FFMPEG_CACHE_DIR:$PATH"
+
+          if [ -x "$FFMPEG_CACHE_DIR/ffmpeg" ] && [ -x "$FFMPEG_CACHE_DIR/ffprobe" ] \
+            && "$FFMPEG_CACHE_DIR/ffmpeg" -version >/dev/null 2>&1 \
+            && "$FFMPEG_CACHE_DIR/ffprobe" -version >/dev/null 2>&1; then
+            exit 0
+          fi
+
+          if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+            TMP_DIR="$(mktemp -d)"
+            if curl -fsSL -o "$TMP_DIR/ffmpeg.gz" \
+                "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-linux-x64.gz" \
+              && curl -fsSL -o "$TMP_DIR/ffprobe.gz" \
+                "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffprobe-linux-x64.gz" \
+              && printf '%s  %s\n' \
+                "bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa" "$TMP_DIR/ffmpeg.gz" \
+                "25d9b6ccb05e3d9de9e04e31e2506d8dd7f9f0418981965ac6df12e8d3afd067" "$TMP_DIR/ffprobe.gz" \
+                | sha256sum -c - \
+              && gunzip -c "$TMP_DIR/ffmpeg.gz" > "$FFMPEG_CACHE_DIR/ffmpeg" \
+              && gunzip -c "$TMP_DIR/ffprobe.gz" > "$FFMPEG_CACHE_DIR/ffprobe" \
+              && chmod +x "$FFMPEG_CACHE_DIR/ffmpeg" "$FFMPEG_CACHE_DIR/ffprobe" \
+              && "$FFMPEG_CACHE_DIR/ffmpeg" -version >/dev/null 2>&1 \
+              && "$FFMPEG_CACHE_DIR/ffprobe" -version >/dev/null 2>&1; then
+              rm -rf "$TMP_DIR"
+              exit 0
+            fi
+            rm -rf "$TMP_DIR" "$FFMPEG_CACHE_DIR/ffmpeg" "$FFMPEG_CACHE_DIR/ffprobe"
+          fi
+
+          command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null \
+            || (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg)
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Python dependencies
+        run: uv sync --locked
+
+      - name: Check skill budget
+        run: pnpm check:skill
+
+      - name: Run Python tests
+        run: pnpm test:python
+
+  test:
+    name: Node ${{ matrix.node }} (shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -23,12 +149,15 @@ jobs:
         node:
           - 22
           - 24
+        shard:
+          - 1
+          - 2
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Install pnpm
         uses: pnpm/action-setup@v6
@@ -43,19 +172,12 @@ jobs:
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version-file: .python-version
-
       - name: Set up uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           version: '0.11.3'
           enable-cache: true
-
-      - name: Ensure ffmpeg is installed
-        run: command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg)
+          cache-python: true
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -63,5 +185,5 @@ jobs:
       - name: Install Python dependencies
         run: uv sync --locked
 
-      - name: Run checks
-        run: pnpm check
+      - name: Run Vitest shard
+        run: pnpm test --shard=${{ matrix.shard }}/2
