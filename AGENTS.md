@@ -6,6 +6,9 @@
   DOM-free and separate from campaign policy, local storage, and ensomi runtimes.
 - `apps/inspector/` owns the human inspection and review experience, including its
   local service. Follow `apps/inspector/DESIGN.md` for interface changes.
+  Ensomi listening and ear-verification interfaces should standardize on `/tempo`;
+  keep temporary or experimental audition interfaces on an isolated branch and
+  worktree so mainline `beatmap-lens` stays unaffected.
 - `harness/` exposes read-only source evidence and human examples to workers.
 - `annotation/` owns discovery, selection, annotation, independent audit, delivery,
   learning, and evaluation. Whole-chart discovery and selected-section annotation
